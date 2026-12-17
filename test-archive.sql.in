@@ -1,0 +1,42 @@
+-- Offline reference for the dedicated Mail-Archiver test account only.
+BEGIN TRANSACTION READ ONLY;
+SET LOCAL search_path = pg_catalog;
+SET LOCAL statement_timeout = '90s';
+WITH target AS MATERIALIZED (
+ SELECT "Id" FROM mail_archiver."MailAccounts"
+ WHERE "Name"='archive' AND "Username"='archive'
+   AND "ImapServer"='192.168.101.161' AND "ImapPort"=19993
+), expected(mid,body,parts) AS (
+ VALUES
+@EXPECTED@
+), emails AS MATERIALIZED (
+ SELECT e."Id" AS id,
+   encode(sha256(convert_to(e."MessageId",'UTF8')),'hex') AS mid,
+   encode(sha256(coalesce(e."OriginalBodyText",convert_to(coalesce(e."BodyUntruncatedText",e."Body",''),'UTF8'))),'hex') ||
+   encode(sha256(coalesce(e."OriginalBodyHtml",convert_to(coalesce(e."BodyUntruncatedHtml",e."HtmlBody",''),'UTF8'))),'hex') AS body
+ FROM mail_archiver."ArchivedEmails" e
+ WHERE e."MailAccountId"=(SELECT "Id" FROM target)
+), payloads AS MATERIALIZED (
+ SELECT e.id, sha256(coalesce(c."Content",a."Content")) AS digest,
+   c."Hash" AS recorded, a."Size" IS DISTINCT FROM octet_length(coalesce(c."Content",a."Content")) AS bad_size
+ FROM emails e JOIN mail_archiver."EmailAttachments" a ON a."ArchivedEmailId"=e.id
+ LEFT JOIN mail_archiver."AttachmentContents" c ON c."Id"=a."AttachmentContentId"
+), per_email AS (
+ SELECT id, encode(sha256(convert_to(string_agg(coalesce(encode(digest,'hex'),'missing'),'' ORDER BY digest),'UTF8')),'hex') AS parts
+ FROM payloads GROUP BY id
+), actual AS (
+ SELECT e.*,coalesce(p.parts,encode(sha256(''::bytea),'hex')) AS parts
+ FROM emails e LEFT JOIN per_email p USING(id)
+)
+SELECT (SELECT count(*) FROM target) AS test_accounts,
+ (SELECT count(*) FROM expected) AS expected_messages,
+ (SELECT count(*) FROM emails) AS stored_messages,
+ (SELECT count(*)-count(DISTINCT mid) FROM emails) AS duplicate_ids,
+ (SELECT count(*) FROM payloads) AS stored_parts,
+ (SELECT count(*) FROM payloads WHERE digest IS NULL OR bad_size OR recorded<>encode(digest,'hex')) AS invalid_parts,
+ count(*) FILTER (WHERE a.id IS NULL) AS missing_ids,
+ count(*) FILTER (WHERE x.mid IS NULL) AS unexpected_ids,
+ count(*) FILTER (WHERE a.body<>x.body) AS body_mismatches,
+ count(*) FILTER (WHERE a.parts<>x.parts) AS messages_with_part_mismatches
+FROM expected x FULL JOIN actual a USING(mid);
+ROLLBACK;

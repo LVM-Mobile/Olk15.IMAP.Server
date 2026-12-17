@@ -1,0 +1,13 @@
+.local/
+bin/
+obj/
+*.sqlite*
+*.olk15*
+*.eml
+*.pem
+*.key
+*.pfx
+.env*
+.DS_Store
+__pycache__/
+/Olk15.IMAP

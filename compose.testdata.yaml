@@ -1,0 +1,28 @@
+name: olk15-imap
+services:
+  imap:
+    build: .
+    command: ["bridge"]
+    ports:
+      - "127.0.0.1:19993:19993"
+      - "127.0.0.1:19995:19994"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 64
+    environment:
+      OLK15_TEST_ROOT: "${OLK15_TEST_ROOT:-../Olk15-TestData}"
+    volumes:
+      - type: bind
+        source: "${OLK15_TEST_ROOT:-../Olk15-TestData}"
+        target: /test-data
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./.local/server:/config:ro
+    healthcheck:
+      test: ["CMD", "/imap", "health"]
+      interval: 10s
+      timeout: 4s
+      retries: 3

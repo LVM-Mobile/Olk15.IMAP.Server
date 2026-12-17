@@ -1,0 +1,18 @@
+name: olk15-imap
+services:
+  imap:
+    build: .
+    ports: ["127.0.0.1:19993:19993"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 192m
+    pids_limit: 48
+    volumes:
+      - ./.local/server:/config:ro
+      - ./.local/source:/source:ro
+    healthcheck:
+      test: ["CMD", "/imap", "health"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
