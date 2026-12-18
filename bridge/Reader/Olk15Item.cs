@@ -35,6 +35,9 @@ public sealed class Olk15Item
     /// <summary>Null when the attachment list is absent.</summary>
     public int? AttachmentCount { get; internal init; }
 
+    /// <summary>Nested cache entries in list order. Null entries are unreadable. Empty when absent or over 4096 entries.</summary>
+    public IReadOnlyList<AttachmentDescriptor?> AttachmentDescriptors { get; internal init; } = [];
+
     /// <summary>iCalendar bytes with the original encoding and line breaks.</summary>
     public ReadOnlyMemory<byte> Calendar { get; internal init; }
 

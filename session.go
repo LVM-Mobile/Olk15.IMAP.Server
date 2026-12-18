@@ -19,6 +19,7 @@ type session struct {
 	data       provider
 	view       *index
 	credential []byte
+	username   string
 }
 
 func reject(text string) error                                               { return &imap.Error{Type: imap.StatusResponseTypeNo, Text: text} }
@@ -43,12 +44,12 @@ func (*session) Expunge(*imapserver.ExpungeWriter, *imap.UIDSet) error { return 
 
 func (s *session) Login(name, password string) error {
 	hash := sha256.Sum256([]byte(password))
-	ok := subtle.ConstantTimeCompare(hash[:], s.credential) == 1 && name == "archive"
+	ok := subtle.ConstantTimeCompare(hash[:], s.credential) == 1 && name == s.username
 	if _, demo := s.data.(fixtureSource); demo {
 		switch {
 		case ok:
 			log.Print("demo: authentication accepted")
-		case name != "archive":
+		case name != s.username:
 			log.Print("demo: authentication denied (unexpected user)")
 		default:
 			log.Print("demo: authentication denied (password mismatch)")

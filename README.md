@@ -98,7 +98,79 @@ ownership. Realignment candidates are tried in memory against surviving Base64
 data. They are never published or written back. An unchanged framing result
 does not establish the presence of a valid Date or Message-ID.
 
+### Offline recovery inventory
+
+Run on macOS with a trusted, static test fixture. This command builds separately
+from the installed reader and does not use Docker, the network, the UID ledger
+or the live profile. Restore the bridge packages once before the offline build.
+
+```sh
+dotnet build bridge -c Release --no-restore -o .local/inventory-build
+python3 test_inventory.py
+OLK15_TEST_ROOT="../Olk15-TestData" dotnet .local/inventory-build/Bridge.dll --inventory-test-data
+```
+
+Append a positive numeric account ID for a multi-account fixture. The command
+reads `Outlook.copy.sqlite` and rejects active WAL and rollback journals.
+The test root comes from the process environment or the sibling fixture.
+The command does not load Compose settings. Redirect stdout to an ignored
+file under `.local/` to retain the aggregate JSON report.
+
+- `NativeOutcomes` partitions the selected account's catalog rows before cache
+  fallback. `NoSource` means no recognized source ownership link.
+- `NoSourceOutcomes` and each `NoSource` matrix independently sum to that
+  subset. Missing caches are expected in a partial fixture. A missing file
+  after cache parsing can indicate an unavailable attachment.
+- `MissingFileCalendarOutcomes` covers a separate subset of linked records
+  with missing files, catalog addresses and calendar data. Never add it to
+  the source-less denominator.
+- A verified cache result passed reconstruction twice with matching output
+  hashes. This does not establish original MIME fidelity, uniqueness by
+  Message-ID, or acceptance by an archive. Nothing is published.
+- Block counts are fixture-wide. Evidence counters overlap. Candidate field
+  names are hypotheses from reverse engineering. Numeric buckets describe
+  observed encodings and never override the catalog or prove completeness.
+
+#### Missing attachment diagnostics
+
+Report version 3 extends `NoSourceMissingFiles`. This section covers only
+`NoSourceOutcomes.MissingFile`. It inspects all attachment links in each
+affected record even when the first link already prevented reconstruction.
+
+- `Messages` counts records. `CatalogParts` counts individual links. A direct
+  or relocated header match only establishes the block ID and kind.
+- `AbsentFromIndex` means the catalog path failed with a missing file or
+  directory and the attachment index had no matching valid block header.
+  This result applies only to the fixture being scanned.
+- `CacheAgreement` compares the catalog ID set with candidate field
+  `0x1400012c` inside the attachment list. Repeated IDs and malformed
+  descriptors are inconclusive. An alternate cached ID cannot assign a file.
+- `MessagesByHtmlReference` groups by the catalog attachment flag and how
+  many absent parts have candidate Content-ID field `0x1e000140` matching
+  a decoded HTML `cid:` reference. Coverage refers to absent parts only.
+  `Unconfirmed` does not establish that a resource is a regular attachment.
+
+- `MissingPartKinds` classifies absent links. An inline image candidate needs
+  an image media type and a unique candidate ID in an HTML image context.
+  A regular attachment candidate has a non-image type, a Unicode filename
+  and no observed CID reference. A hyperlink alone cannot establish an image.
+- `MissingMessageKinds` requires agreement on all block IDs and missing part
+  kinds. Duplicate candidates, unresolved CIDs and conflicting evidence remain
+  ambiguous. A header match does not establish payload integrity.
+- HTML analysis uses AngleSharp offline. It checks common URI attributes,
+  srcset and simple CSS url() references. It cannot establish completeness
+  for Content-Location links or complex CSS.
+
+The report contains counts only. Neither candidate field makes incomplete
+messages eligible for publication.
+
 ### Compare the test archive
+
+To check the live native-source recovery rules against the configured offline
+fixture, run `python3 testdata.py dotnet bridge/bin/Release/net10.0/Bridge.dll --check-test-recovery`.
+This prints aggregate counts and verifies each eligible revision twice without
+publishing or changing the UID ledger. A partial fixture can have many catalog
+rows with missing files.
 
 The test-data check previews UID changes against an in-memory copy of the
 test ledger. The running service reads a fixed generation until restarted.
@@ -125,6 +197,66 @@ and content changes produce a nonzero exit status. Mail-Archiver can rewrite
 HTML and reconstruct MIME during export. Investigate differences before
 concluding data loss. This does not certify raw headers or MIME byte identity.
 
+## Docker Desktop on the Mac
+
+Build the local image with `make desktop-image`, build the reader with
+`dotnet build bridge -c Release`, and provision the local configuration
+with `python3 init.py --live` on first use. The password stays in
+`.local/live/password`. Never put passwords in container variables.
+
+In Docker Desktop open Images, choose `olk15-imap-server:production`, then
+Run and expand Optional settings. Reopen any dialog left open during a rebuild.
+
+| Setting | Value |
+| --- | --- |
+| Container name | `olk15.imap.server` |
+| Host port for 19993/tcp | `29993` |
+| Only volume | Absolute path to this project's `.local/live/server` at `/config`, read-only where supported |
+| OLK15_PROFILE_ROOT | Absolute Mac Data directory containing Outlook.sqlite, without shell quotes |
+| OLK15_ACCOUNT_ID | Optional positive numeric account ID |
+| OLK15_USERNAME | Defaults to `archive` |
+| OLK15_RECONSTRUCT | Defaults to `true`. Set `false` for unchanged MIME only |
+| OLK15_READ_ONLY | Always `true` |
+
+A host port without an IP binding can listen on all interfaces. Restrict
+access to the intended client and use a certificate valid for the host
+address. The Compose workflow below supports loopback-only publication.
+Do not run both workflows on the same IMAP port.
+
+Only the Mac reader opens Outlook files. Keep the profile outside the
+container. Docker Desktop stores the host path as plain text in container
+settings. The desktop launcher reads those settings from the running container
+in the desktop-linux context. It ignores the project's .env file.
+
+### Start and stop with Docker Desktop
+
+Install once as the logged-in Mac user with `python3 install_agent.py`.
+The LaunchAgent watches `olk15.imap.server` in Docker Desktop. Start that
+container to connect. The first time, confirm the catalog path on the Mac.
+Leave the ID unset to choose an account from the list of IDs and counts.
+Cancel to pause until the next container restart. The reader remembers the
+choice for that catalog and account setting under `.local/live/`. To choose
+another account, recreate the container with its explicit numeric ID.
+
+Stop the container to disconnect. The agent stays idle while Docker is
+unavailable, starts at login, and reconnects when the container comes back.
+It does not start Docker or containers. Use `.local/desktop-agent.log` for
+diagnostics and `python3 install_agent.py --remove` to uninstall. Reinstall
+after moving the project. The manual launcher is an alternative to the agent.
+
+### Manual reader
+
+If the account ID is unknown, leave it unset, start the container and run
+`python3 desktop.py --probe` on the Mac. Use `python3 desktop.py --account ID`
+with the selected number. If the ID is already configured, use
+`python3 desktop.py`. Append the container name if you chose a different name.
+Keep this process running during synchronization. Restart it after a container
+restart. Each profile and account has a separate desktop UID ledger.
+
+The reader channel runs through `docker exec -i` with mutual TLS and no
+published reader port. Use `python3 integration.py --desktop` to verify the
+current image with an isolated generated catalog and temporary credentials.
+
 ## Connect a profile
 
 Start the local server and enumerate numeric account IDs. Substitute the actual
@@ -146,6 +278,15 @@ dotnet bridge/bin/Release/net10.0/Bridge.dll "$catalog" 1 --reconstruct
 Omit `--reconstruct` to allow only unchanged MIME. The reader reports eligible and
 withheld counts before connecting. A missing reader, a failed scan or zero
 eligible messages cannot silently present a successful empty inventory.
+An initial scan with zero eligible messages pauses the automatic reader until
+the next container restart. The previous UID ledger is preserved.
+
+For a single complete native source, the live reader checks the unique catalog
+ownership, classic block ID, download status, Message-ID and MIME structure.
+A missing cache file is allowed for this case. Existing caches must still match.
+Mixed, related and alternative bodies are supported. CR-only normalization
+requires reconstruction enabled and matching headers, decoded body and resource
+hashes. Unlinked sources and cached HTML projections stay out of live mode.
 
 | Mail-Archiver setting | Live value |
 | --- | --- |

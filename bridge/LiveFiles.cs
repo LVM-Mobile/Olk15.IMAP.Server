@@ -69,7 +69,7 @@ internal sealed class LiveFiles
         string? revision = null)
     {
         var group = new LiveFiles();
-        var result = ProfileRecovery.Recover(root, record, reconstruct, revision, default, group.Read);
+        var result = ProfileRecovery.Recover(root, record, reconstruct, revision, default, group.Read, live: true);
         if (result.Issue != RecoveryIssue.None) return result;
         try
         {

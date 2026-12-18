@@ -1,0 +1,7 @@
+FROM scratch
+COPY --chmod=0555 .local/bin/imap /imap
+USER 65532:65532
+ENV OLK15_USERNAME=archive OLK15_RECONSTRUCT=true OLK15_READ_ONLY=true
+EXPOSE 19993/tcp
+ENTRYPOINT ["/imap"]
+CMD ["desktop"]

@@ -7,6 +7,26 @@ using System.Text.Json;
 // Offline test fixture only. Never publish or join a part by name or digest.
 internal static class TestInventory
 {
+    internal static void CheckRecovery()
+    {
+        using (LiveFiles.OpenTestFile(TestMailbox.Catalog)) { }
+        long account = ProfileCatalog.Probe(TestMailbox.Catalog).Accounts.Single().AccountId!.Value;
+        var results = new Dictionary<string, int>();
+        var paths = new HashSet<string>();
+        foreach (var record in ProfileCatalog.ReadAvailable(TestMailbox.Catalog, account, paths))
+        {
+            if (record.NativeSources != 1 || record.Ambiguous || record.FolderChain == null) continue;
+            var result = LiveFiles.Recover(TestMailbox.Root, record, true);
+            string key = result.Issue == RecoveryIssue.None ? "Eligible" : result.Issue.ToString();
+            results[key] = results.GetValueOrDefault(key) + 1;
+            if (result.Issue != RecoveryIssue.None) continue;
+            var again = LiveFiles.Recover(TestMailbox.Root, record, true, result.Revision);
+            if (again.Issue != RecoveryIssue.None || again.OutputSha256 != result.OutputSha256)
+                throw new InvalidDataException("Unstable revision");
+        }
+        Console.WriteLine(JsonSerializer.Serialize(results));
+    }
+
     internal static void Run()
     {
         var root = Path.GetDirectoryName(TestMailbox.Catalog)!;

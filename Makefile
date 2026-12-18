@@ -48,3 +48,7 @@ verify-data:
 .PHONY: audit-test-data
 audit-test-data:
 	python3 testdata.py dotnet run --project bridge -c Release -- --audit-test-data
+
+.PHONY: desktop-image
+desktop-image: build
+	docker build --load -f Dockerfile.desktop -t olk15-imap-server:production .

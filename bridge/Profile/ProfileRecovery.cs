@@ -96,7 +96,7 @@ public static partial class ProfileRecovery
         => Recover(dataRoot, record, allowReconstruction, expectedRevision, token, File.OpenRead);
 
     internal static RecoveryResult Recover(string dataRoot, ProfileRecord record, bool allowReconstruction,
-        string? expectedRevision, CancellationToken token, Func<string,FileStream> open)
+        string? expectedRevision, CancellationToken token, Func<string,FileStream> open, bool live = false)
     {
         token.ThrowIfCancellationRequested();
         var result = new RecoveryResult(RecoveryIssue.None);
@@ -137,9 +137,18 @@ public static partial class ProfileRecovery
         {
             Append(System.Text.Encoding.UTF8.GetBytes(FormattableString.Invariant(
                 $"{record.AccountId}/{record.FolderId}/{record.RecordId}/{record.HasAttachments}/{record.InternetId}")));
-            var cache = Load(record.CachePath, Olk15Kind.Message);
-            if (cache.RecordId != record.RecordId) throw new Rejected(RecoveryIssue.IdentityMismatch);
-            result.ExpectedParts = cache.AttachmentCount;
+            if (live && record.PartiallyDownloaded == true) throw new Rejected(RecoveryIssue.UnknownExpectation);
+            bool native = live && record.NativeSources == 1 && record.Files.Count == 1 &&
+                record.Files[0].BlockId.Length == 40 && record.PartiallyDownloaded == false &&
+                record.HasAttachments.HasValue && !string.IsNullOrWhiteSpace(record.InternetId);
+            Olk15Item? cache = null;
+            try { cache = Load(record.CachePath, Olk15Kind.Message); }
+            catch (Exception e) when (native && e is FileNotFoundException or DirectoryNotFoundException)
+            {
+                Append("no-cache"u8);
+            }
+            if (cache != null && cache.RecordId != record.RecordId) throw new Rejected(RecoveryIssue.IdentityMismatch);
+            result.ExpectedParts = cache?.AttachmentCount;
             Olk15Item? source = null;
             foreach (var file in record.Files)
             {
@@ -167,15 +176,19 @@ public static partial class ProfileRecovery
             if (source == null) throw new Rejected(RecoveryIssue.NoSource);
             using var message = source.OpenMessage();
             if (string.IsNullOrWhiteSpace(message.MessageId) ||
-                !Matches(record.InternetId, message.MessageId) || !Matches(cache.MessageId, message.MessageId) ||
-                (string.IsNullOrWhiteSpace(record.InternetId) && string.IsNullOrWhiteSpace(cache.MessageId)))
+                !Matches(record.InternetId, message.MessageId) || !Matches(cache?.MessageId, message.MessageId) ||
+                (string.IsNullOrWhiteSpace(record.InternetId) && string.IsNullOrWhiteSpace(cache?.MessageId)))
                 throw new Rejected(RecoveryIssue.IdentityMismatch);
             if (message.Headers.Contains("DKIM-Signature") || IsProtected(message.Body!))
                 throw new Rejected(RecoveryIssue.ProtectedContent);
 
+            if (native)
+                return RecoverNative(source, message, record, result, allowReconstruction);
+
             var embedded = Inspect(message);
+            ValidateResources(message.Body!);
             result.EmbeddedParts = embedded.Count;
-            if (cache.AttachmentCount is not int count) throw new Rejected(RecoveryIssue.UnknownExpectation);
+            if (cache?.AttachmentCount is not int count) throw new Rejected(RecoveryIssue.UnknownExpectation);
             if (record.HasAttachments is bool flag && flag != (count > 0))
                 throw new Rejected(RecoveryIssue.Ambiguous);
             if (embedded.Count + detached.Count < count) throw new Rejected(RecoveryIssue.MissingPart);
@@ -277,6 +290,7 @@ public static partial class ProfileRecovery
         output.Position = 0;
         using var check = MimeMessage.Load(output, token);
         var parts = Inspect(check);
+        ValidateResources(check.Body!);
         if (check.MessageId != message.MessageId || parts.Count != detached.Count ||
             ((TextPart)((Multipart)check.Body!)[0]).Text.ReplaceLineEndings() != original.ReplaceLineEndings())
             throw new Rejected(RecoveryIssue.InvalidData);

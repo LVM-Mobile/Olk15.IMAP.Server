@@ -21,12 +21,14 @@ internal static class Olk15BinaryParser
     private static readonly Encoding Utf16 = new UnicodeEncoding(false, false, true);
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
-    internal static Olk15Item Parse(ReadOnlyMemory<byte> file)
+    internal delegate void ObserveField(uint tag, ReadOnlySpan<byte> value);
+
+    internal static Olk15Item Parse(ReadOnlyMemory<byte> file, ObserveField? observe = null)
     {
         var bytes = file.Span;
         var kind = ReadKind(bytes) ?? throw new InvalidDataException("Invalid or unsupported OLK15 header.");
         if (kind == Olk15Kind.Message)
-            return ReadFields(ReadUInt32(bytes, IdOffset), bytes[HeaderSize..]);
+            return ReadFields(ReadUInt32(bytes, IdOffset), bytes[HeaderSize..], observe);
         if (bytes.Length == HeaderSize) throw new InvalidDataException("Empty OLK15 block.");
 
         return new Olk15Item(kind)
@@ -54,7 +56,7 @@ internal static class Olk15BinaryParser
         return null;
     }
 
-    private static Olk15Item ReadFields(uint recordId, ReadOnlySpan<byte> table)
+    private static Olk15Item ReadFields(uint recordId, ReadOnlySpan<byte> table, ObserveField? observe)
     {
         if (table.Length < DirectoryHeaderSize) throw new InvalidDataException("Missing field directory.");
         uint count = ReadUInt32(table, 0);
@@ -68,6 +70,7 @@ internal static class Olk15BinaryParser
         string? messageId = null, subject = null, html = null, preview = null;
         ReadOnlyMemory<byte> calendar = default, headers = default;
         int? attachmentCount = null;
+        List<AttachmentDescriptor?> descriptors = [];
         var seen = new HashSet<Olk15Field>();
         for (int i = 0; i < count; i++)
         {
@@ -77,6 +80,7 @@ internal static class Olk15BinaryParser
             if (size > payload.Length) throw new InvalidDataException("Truncated field.");
             var field = payload[..(int)size];
             payload = payload[(int)size..];
+            observe?.Invoke((uint)tag, field);
             if (!Enum.IsDefined(tag)) continue;
             if (!seen.Add(tag)) throw new InvalidDataException("Duplicate message field.");
             if (field.IsEmpty) continue;
@@ -94,7 +98,10 @@ internal static class Olk15BinaryParser
                         throw new InvalidDataException("Invalid calendar envelope.");
                     calendar = field.ToArray();
                     break;
-                case Olk15Field.AttachmentList: attachmentCount = CountAttachments(field); break;
+                case Olk15Field.AttachmentList:
+                    attachmentCount = VisitAttachments(field, field.Length >= 4 && ReadUInt32(field, 0) <= 4096
+                        ? raw => descriptors.Add(AttachmentDescriptor.Parse(raw)) : null);
+                    break;
             }
         }
         if (!payload.IsEmpty) throw new InvalidDataException("Unclaimed field data.");
@@ -108,11 +115,12 @@ internal static class Olk15BinaryParser
             Preview = preview,
             Calendar = calendar,
             TransportHeaders = headers,
+            AttachmentDescriptors = descriptors.AsReadOnly(),
             AttachmentCount = attachmentCount
         };
     }
 
-    private static int CountAttachments(ReadOnlySpan<byte> field)
+    internal static int VisitAttachments(ReadOnlySpan<byte> field, Action<ReadOnlySpan<byte>>? visit = null)
     {
         if (field.Length < 4 || ReadUInt32(field, 0) > (field.Length - 4) / 2)
             throw new InvalidDataException("Invalid attachment directory.");
@@ -122,6 +130,7 @@ internal static class Olk15BinaryParser
         {
             int length = BinaryPrimitives.ReadUInt16LittleEndian(field[(4 + 2 * i)..]);
             if (length == 0 || length > remaining) throw new InvalidDataException("Invalid attachment size.");
+            visit?.Invoke(field.Slice(field.Length - remaining, length));
             remaining -= length;
         }
         if (remaining != 0) throw new InvalidDataException("Unclaimed attachment data.");

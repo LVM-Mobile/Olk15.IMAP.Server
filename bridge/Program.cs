@@ -5,6 +5,15 @@ using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using Olk15.Profile;
 
+if (args is ["--inventory-test-data", ..])
+    return InventoryCommand.Run(args);
+
+if (OperatingSystem.IsMacOS() && args is ["--check-test-recovery"])
+{
+    TestInventory.CheckRecovery();
+    return 0;
+}
+
 if (OperatingSystem.IsMacOS() && args is ["--audit-test-data"])
 {
     TestInventory.Run();
@@ -33,7 +42,8 @@ try
         : null;
     string catalog = test ? TestMailbox.Catalog : Path.GetFullPath(args[0]);
     long account = test ? 0 : long.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture);
-    string ledgerPath = test ? TestMailbox.LedgerPath : $"{home}/uids.sqlite";
+    string ledgerPath = test ? TestMailbox.LedgerPath :
+        Environment.GetEnvironmentVariable("OLK15_DESKTOP_LEDGER") ?? $"{home}/uids.sqlite";
     using var ledger = new Ledger(ledgerPath, $"{catalog}\n{account}", args is ["--test-data-check"]);
     int retired = test ? ledger.RetiredCount() : 0;
     IMailbox mailbox = test ? new TestMailbox(ledger) : new Mailbox(catalog, account, args.Length == 3, ledger);
@@ -86,6 +96,11 @@ try
             await stream.WriteAsync(response);
         }
     }
+}
+catch (EmptyMailboxException)
+{
+    Console.Error.WriteLine("No eligible messages. No IMAP generation published.");
+    return 3;
 }
 catch (Exception error)
 {

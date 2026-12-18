@@ -9,6 +9,8 @@ internal interface IMailbox
     ReadOnlyMemory<byte> Fetch(uint validity, uint uid);
 }
 
+internal sealed class EmptyMailboxException : Exception;
+
 internal sealed record Candidate(ProfileRecord Record, string Revision, string Digest, int Size, long Sent, string Folder);
 
 internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger ledger) : IMailbox
@@ -71,7 +73,8 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
                 "Folder-" + record.FolderId.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         }
         Console.Error.WriteLine($"Scan rows={total} eligible={candidates.Count} withheld={JsonSerializer.Serialize(reasons)}");
-        if (total != selected.Messages || candidates.Count == 0) throw new InvalidDataException("No usable generation.");
+        if (total != selected.Messages) throw new InvalidDataException("Incomplete catalog scan.");
+        if (candidates.Count == 0) throw new EmptyMailboxException();
         var generation = ledger.Publish(candidates.Select(c => new Entry(c.Record.RecordId, c.Revision, c.Digest, c.Size, c.Sent, c.Folder)));
         var published = new Dictionary<uint, Candidate>();
         for (int i = 0; i < candidates.Count; i++) published.Add(generation.Items[i].Uid, candidates[i]);

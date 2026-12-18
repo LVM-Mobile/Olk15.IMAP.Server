@@ -11,3 +11,4 @@ obj/
 .DS_Store
 __pycache__/
 /Olk15.IMAP
+plan_*.md

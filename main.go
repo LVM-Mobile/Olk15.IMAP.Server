@@ -44,6 +44,14 @@ func main() {
 		health()
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "relay" {
+		relay()
+		return
+	}
+	username := "archive"
+	if value, set := os.LookupEnv("OLK15_READ_ONLY"); set && value != "true" {
+		log.Fatal("OLK15_READ_ONLY must be true")
+	}
 	cert, err := tls.LoadX509KeyPair("/config/cert.pem", "/config/key.pem")
 	if err != nil {
 		log.Fatal("Invalid TLS configuration")
@@ -53,9 +61,14 @@ func main() {
 		log.Fatal("Invalid credentials")
 	}
 	var src provider
-	if len(os.Args) == 2 && os.Args[1] == "bridge" {
+	if len(os.Args) == 2 && (os.Args[1] == "bridge" || os.Args[1] == "desktop") {
+		address := ":19994"
+		if os.Args[1] == "desktop" {
+			address = privateReader
+			username = desktopSettings()
+		}
 		reader := &remote{}
-		if err := reader.listen(cert); err != nil {
+		if err := reader.listen(cert, address); err != nil {
 			log.Fatal("Reader channel unavailable")
 		}
 		src = reader
@@ -77,7 +90,7 @@ func main() {
 		log.Fatal(err)
 	}
 	server := imapserver.New(&imapserver.Options{Caps: imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapNamespace: {}}, NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
-		return &session{data: src, credential: credential}, nil, nil
+		return &session{data: src, credential: credential, username: username}, nil, nil
 	}})
 	log.Fatal(server.Serve(listener))
 }

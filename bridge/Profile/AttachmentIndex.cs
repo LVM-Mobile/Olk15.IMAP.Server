@@ -48,6 +48,8 @@ public sealed class AttachmentIndex
         return index;
     }
 
+    internal bool IsAmbiguous(string id) => paths.TryGetValue(id, out var path) && path == null;
+
     internal string? Lookup(string tree, string id) =>
         Path.GetFullPath(tree) == root ? paths.GetValueOrDefault(id) : null;
 }

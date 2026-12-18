@@ -33,6 +33,7 @@ public sealed class ProfileRecord
     public int DetachedParts { get; internal set; }
     public bool HasCacheLink => CachePath != null;
     public bool Ambiguous { get; internal set; }
+    internal bool DuplicateRecord { get; set; }
     internal string? CachePath { get; }
     internal string? InternetId { get; }
     internal (string From, string To, string Cc)? CacheAddresses { get; set; }
@@ -117,8 +118,28 @@ public static class ProfileCatalog
         IReadOnlySet<string> cachePaths, CancellationToken token = default)
         => ReadCore(databasePath, accountId, cachePaths, token, true);
 
+    internal static (long DuplicateRows, long UnownedSources) InventoryCounts(string catalog, long account, CancellationToken token)
+    {
+        using var db = Open(catalog);
+        using var cancel = token.Register(() => SQLitePCL.raw.sqlite3_interrupt(db.Handle));
+        using var cmd = db.CreateCommand();
+        cmd.Parameters.AddWithValue("$account", account);
+        cmd.Parameters.AddWithValue("$source", Source);
+        cmd.CommandText = """
+            SELECT (SELECT count(*) - count(DISTINCT Record_RecordID) FROM Mail WHERE Record_AccountUID=$account),
+                   (SELECT count(*) FROM Blocks WHERE BlockTag=$source AND BlockID NOT IN
+                        (SELECT BlockID FROM Mail_OwnedBlocks WHERE BlockID IS NOT NULL))
+            """;
+        using var row = cmd.ExecuteReader();
+        row.Read();
+        return (row.GetInt64(0), row.GetInt64(1));
+    }
+
+    internal static IEnumerable<ProfileRecord> ReadInventory(string catalog, long account, CancellationToken token)
+        => ReadCore(catalog, account, null, token, inventory: true);
+
     private static IEnumerable<ProfileRecord> ReadCore(string databasePath, long accountId,
-        IReadOnlySet<string>? cachePaths, CancellationToken token, bool availableOnly = false)
+        IReadOnlySet<string>? cachePaths, CancellationToken token, bool availableOnly = false, bool inventory = false)
     {
         token.ThrowIfCancellationRequested();
         using var db = Open(databasePath);
@@ -133,25 +154,24 @@ public static class ProfileCatalog
             while (folders.Read())
                 parents.Add(folders.GetInt64(0), folders.IsDBNull(1) ? null : folders.GetInt64(1));
 
-        cmd.CommandText = """
-            SELECT count(*) FROM pragma_table_info('Mail')
-            WHERE name IN ('Message_PartiallyDownloaded','Message_TimeSent')
-            """;
-        bool cacheMetadata = (long)cmd.ExecuteScalar()! == 2;
-        cmd.CommandText = """
-            SELECT count(*) FROM pragma_table_info('Mail') WHERE name IN
-            ('Message_SenderAddressList','Message_ToRecipientAddressList','Message_CCRecipientAddressList',
-             'Message_Hidden','Message_IsOutgoingMessage','Message_Size')
-            """;
-        bool withEnvelope = cachePaths != null && (long)cmd.ExecuteScalar()! == 6;
-        using var addresses = db.CreateCommand();
-        addresses.CommandText = """
-            SELECT Message_SenderAddressList,Message_ToRecipientAddressList,Message_CCRecipientAddressList
-            FROM Mail WHERE Record_AccountUID=$account AND Record_RecordID=$id
-              AND Message_Hidden=0 AND Message_IsOutgoingMessage=0
-            """;
-        addresses.Parameters.AddWithValue("$account", accountId);
-        var key = addresses.Parameters.Add("$id", SqliteType.Integer);
+        cmd.CommandText = "SELECT name FROM pragma_table_info('Mail')";
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var schema = cmd.ExecuteReader())
+            while (schema.Read()) columns.Add(schema.GetString(0));
+
+        bool hasPartial = columns.Contains("Message_PartiallyDownloaded");
+        bool hasSent = columns.Contains("Message_TimeSent");
+        string partial = hasPartial && (inventory || hasSent) ? "m.Message_PartiallyDownloaded" : "NULL";
+        string sent = hasSent && (inventory || hasPartial) ? "m.Message_TimeSent" : "NULL";
+        bool withEnvelope = (inventory || cachePaths != null) &&
+            columns.IsSupersetOf(["Message_SenderAddressList", "Message_ToRecipientAddressList",
+                "Message_CCRecipientAddressList", "Message_Hidden", "Message_IsOutgoingMessage", "Message_Size"]);
+        string envelopeColumns = withEnvelope ? """
+            m.Message_Size,
+            CASE WHEN m.Message_Hidden=0 AND m.Message_IsOutgoingMessage=0 THEN m.Message_SenderAddressList END,
+            CASE WHEN m.Message_Hidden=0 AND m.Message_IsOutgoingMessage=0 THEN m.Message_ToRecipientAddressList END,
+            CASE WHEN m.Message_Hidden=0 AND m.Message_IsOutgoingMessage=0 THEN m.Message_CCRecipientAddressList END
+            """ : "NULL, NULL, NULL, NULL";
         // Restrict the keys that need counting, never the set of possible owners.
         string subset = "", blockFilter = "", pathFilter = "", mailFilter = "";
         if (availableOnly)
@@ -181,8 +201,8 @@ public static class ProfileCatalog
             SELECT m.Record_RecordID, m.Record_FolderID, m.PathToDataFile,
               m.Message_MessageID, m.Message_HasAttachment, o.Record_RecordID, o.BlockTag,
               b.BlockTag, b.PathToDataFile, owners.n, paths.n, ids.n, records.n, hex(o.BlockID),
-              {(cacheMetadata ? "m.Message_PartiallyDownloaded, m.Message_TimeSent" : "NULL, NULL")},
-              {(withEnvelope ? "m.Message_Size" : "NULL")}
+              {partial}, {sent},
+              {envelopeColumns}
             FROM Mail m LEFT JOIN Mail_OwnedBlocks o ON m.Record_RecordID=o.Record_RecordID
               LEFT JOIN Blocks b ON o.BlockID=b.BlockID
               LEFT JOIN owners ON o.BlockID=owners.BlockID
@@ -211,16 +231,12 @@ public static class ProfileCatalog
                     MessageSize = rows.IsDBNull(16) ? null : rows.GetInt64(16)
                 };
                 if (withEnvelope && rows.GetInt64(12) == 1 && current.CachePath is { } path &&
-                    cachePaths!.Contains(Uri.UnescapeDataString(path)))
-                {
-                    key.Value = id;
-                    using var data = addresses.ExecuteReader();
-                    if (data.Read() && !data.IsDBNull(0) && !data.IsDBNull(1))
-                        current.CacheAddresses = (data.GetString(0), data.GetString(1),
-                            data.IsDBNull(2) ? "" : data.GetString(2));
-                }
+                    (inventory || cachePaths!.Contains(Uri.UnescapeDataString(path))) &&
+                    !rows.IsDBNull(17) && !rows.IsDBNull(18))
+                    current.CacheAddresses = (rows.GetString(17), rows.GetString(18),
+                        rows.IsDBNull(19) ? "" : rows.GetString(19));
             }
-            if (rows.GetInt64(12) != 1) current.Ambiguous = true;
+            if (rows.GetInt64(12) != 1) current.DuplicateRecord = current.Ambiguous = true;
             if (rows.IsDBNull(5)) continue;
             if (rows.IsDBNull(6) || rows.IsDBNull(7) || rows.IsDBNull(8) ||
                 rows.GetInt64(6) != rows.GetInt64(7) || rows.GetInt64(9) != 1 || rows.GetInt64(10) != 1 ||

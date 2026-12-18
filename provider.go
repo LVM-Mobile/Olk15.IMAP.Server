@@ -80,12 +80,12 @@ type remote struct {
 	cached *index
 }
 
-func (r *remote) listen(cert tls.Certificate) error {
+func (r *remote) listen(cert tls.Certificate, address string) error {
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(read("/config/reader.pem")) {
 		return stale
 	}
-	ln, err := tls.Listen("tcp", ":19994", &tls.Config{
+	ln, err := tls.Listen("tcp", address, &tls.Config{
 		Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12,
 		ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
 	})

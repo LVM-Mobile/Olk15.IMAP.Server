@@ -77,9 +77,10 @@ public static partial class ProfileRecovery
                 mail.Headers.Add("X-Olk15-Folder-Id", record.FolderId.ToString(System.Globalization.CultureInfo.InvariantCulture));
             }
             var expected = new List<string>();
+            var relatedHashes = new List<string>();
             var ids = new HashSet<string>(StringComparer.Ordinal);
-            var references = Regex.Matches(cache.Html, """(?i)cid:([^"'<>\s)]+)""")
-                .Select(m => Uri.UnescapeDataString(m.Groups[1].Value)).ToHashSet(StringComparer.Ordinal);
+            var references = HtmlResources.Parse(cache.Html);
+            if (references.Invalid) return new(RecoveryIssue.UnsupportedStructure);
             var body = new TextPart("html") { Text = cache.Html, ContentTransferEncoding = ContentEncoding.Base64 };
             mail.Body = body;
             string seed = Convert.ToHexString(SHA256.HashData(cache.TransportHeaders.IsEmpty
@@ -89,6 +90,7 @@ public static partial class ProfileRecovery
                 var mixed = new Multipart("mixed") { Boundary = "=_olk15_cache_" + seed[..40] };
                 mail.Body = mixed;
                 mixed.Add(body);
+                Multipart? related = null;
                 foreach (var file in record.Files)
                 {
                     if (file.Kind == Olk15Kind.MessageSource) continue;
@@ -106,23 +108,44 @@ public static partial class ProfileRecovery
                     mixed.Add(entity);
                     if (entity is not MimePart part || part.Content == null || IsProtected(part) ||
                         part.ContentTransferEncoding != ContentEncoding.Base64 ||
-                        string.IsNullOrWhiteSpace(part.FileName)) return new(RecoveryIssue.UnsupportedStructure);
+                        (part.IsAttachment && string.IsNullOrWhiteSpace(part.FileName))) return new(RecoveryIssue.UnsupportedStructure);
                     if (part.ContentId is { } id && !ids.Add(id)) return new(RecoveryIssue.Ambiguous);
-                    if (!part.IsAttachment && (part.ContentId == null || !references.Contains(part.ContentId)))
+                    if (!part.IsAttachment && (part.ContentId == null || !references.Ids.Contains(part.ContentId)))
                         return new(RecoveryIssue.UnsupportedStructure);
                     int size = ValidateEncoding(part);
                     if (part.ContentDisposition?.Size is long declared && declared != size)
                         return new(RecoveryIssue.InvalidData);
                     using var bytes = part.Content.Open();
-                    expected.Add(Convert.ToHexString(SHA256.HashData(bytes)));
+                    string hash = Convert.ToHexString(SHA256.HashData(bytes));
+                    if (!part.IsAttachment)
+                    {
+                        if (related == null)
+                        {
+                            related = new Multipart("related") { Boundary = "=_olk15_related_" + seed[..40] };
+                            related.ContentType.Parameters["type"] = "text/html";
+                            related.Add(body);
+                            mixed[0] = related;
+                        }
+                        mixed.Remove(part);
+                        related.Add(part);
+                        relatedHashes.Add(hash);
+                    }
+                    else expected.Add(hash);
                 }
                 if (!cache.Calendar.IsEmpty)
                 {
                     AddCalendar(mixed, cache.Calendar);
                     expected.Add(Convert.ToHexString(SHA256.HashData(cache.Calendar.Span)));
                 }
+                if (related != null && mixed.Count == 1)
+                {
+                    mixed.Remove(related);
+                    mail.Body = related;
+                    mixed.Dispose();
+                }
             }
-            if (!references.IsSubsetOf(ids)) return new(RecoveryIssue.MissingPart);
+            expected.InsertRange(0, relatedHashes);
+            if (!references.Ids.IsSubsetOf(ids)) return new(RecoveryIssue.MissingPart);
             using var output = new LimitedOutput();
             var format = FormatOptions.Default.Clone();
             format.NewLineFormat = NewLineFormat.Dos;
@@ -135,6 +158,7 @@ public static partial class ProfileRecovery
                 check.HtmlBody?.ReplaceLineEndings() != cache.Html.ReplaceLineEndings() ||
                 check.Headers["X-Olk15-Recovery"] != "cached-html")
                 return new(RecoveryIssue.InvalidData);
+            ValidateResources(check.Body!);
             var parts = check.BodyParts.OfType<MimePart>().Skip(1).ToArray();
             if (parts.Length != expected.Count) return new(RecoveryIssue.InvalidData);
             for (int i = 0; i < parts.Length; i++)
