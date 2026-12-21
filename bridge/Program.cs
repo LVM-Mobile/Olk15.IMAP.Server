@@ -5,8 +5,8 @@ using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using Olk15.Profile;
 
-if (args is ["--inventory-test-data", ..])
-    return InventoryCommand.Run(args);
+if (args is ["--inventory-test-data" or "--inventory-live", ..])
+    return await InventoryCommand.RunAsync(args);
 
 if (OperatingSystem.IsMacOS() && args is ["--check-test-recovery"])
 {
@@ -21,9 +21,9 @@ if (OperatingSystem.IsMacOS() && args is ["--audit-test-data"])
 }
 
 bool test = args is ["--test-data"] or ["--test-data-check"];
-if (!OperatingSystem.IsMacOS() || (!test && args is not ([_, _] or [_, _, "--reconstruct"])))
+if (!OperatingSystem.IsMacOS() || (!test && args is not ([_, _] or [_, _, "--reconstruct"] or [_, _, "--reconstruct", "--verified-cache"])))
 {
-    Console.Error.WriteLine("macOS: Bridge --probe CATALOG | Bridge CATALOG ACCOUNT_ID [--reconstruct]");
+    Console.Error.WriteLine("macOS: Bridge --probe CATALOG | Bridge CATALOG ACCOUNT_ID [--reconstruct [--verified-cache]]");
     return 2;
 }
 
@@ -46,7 +46,7 @@ try
         Environment.GetEnvironmentVariable("OLK15_DESKTOP_LEDGER") ?? $"{home}/uids.sqlite";
     using var ledger = new Ledger(ledgerPath, $"{catalog}\n{account}", args is ["--test-data-check"]);
     int retired = test ? ledger.RetiredCount() : 0;
-    IMailbox mailbox = test ? new TestMailbox(ledger) : new Mailbox(catalog, account, args.Length == 3, ledger);
+    IMailbox mailbox = test ? new TestMailbox(ledger) : new Mailbox(catalog, account, args.Length >= 3, ledger, args.Length == 4);
     await mailbox.IndexAsync();
     if (args is ["--test-data-check"])
     {
@@ -55,45 +55,107 @@ try
     }
     using var server = X509Certificate2.CreateFromPem(File.ReadAllText($"{home}/server/cert.pem"));
     using var reader = X509Certificate2.CreateFromPemFile($"{home}/reader.pem", $"{home}/reader.key");
-    using var client = new TcpClient { NoDelay=true };
     int port = test ? 19995 : int.Parse(Environment.GetEnvironmentVariable("OLK15_BRIDGE_PORT") ?? "19994");
-    await client.ConnectAsync("127.0.0.1", port);
-    using var stream = new SslStream(client.GetStream(),false,(_, peer, _, _) =>
-        peer != null && peer.GetRawCertData().AsSpan().SequenceEqual(server.RawData) &&
-        DateTime.Now >= server.NotBefore && DateTime.Now <= server.NotAfter);
-    await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions {
-        TargetHost = "localhost", ClientCertificates = [reader], EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
-    });
-    Console.Error.WriteLine("Reader connected. Keep this process running.");
-    // IndexAsync returns the same immutable buffer until a generation changes.
-    byte[]? sentIndex = null;
-    byte[] unchanged = [1];
-    var request = new byte[8];
-    var frame = new byte[16*1024];
+    bool reconnect = !test && Environment.GetEnvironmentVariable("OLK15_DESKTOP_RECONNECT") == "1";
+    int retryMs = 500;
+    string stage = "connect";
+    var timer = new System.Diagnostics.Stopwatch();
     while (true)
     {
-        await stream.ReadExactlyAsync(request);
-        uint validity = BinaryPrimitives.ReadUInt32BigEndian(request);
-        uint uid = BinaryPrimitives.ReadUInt32BigEndian(request.AsSpan(4));
-        ReadOnlyMemory<byte> response;
-        if (validity == 0 && uid <= 1)
+        try { await ServeRelayAsync(); }
+        catch (Exception error) when (reconnect && (error is IOException or SocketException or AuthenticationException or OperationCanceledException))
         {
-            var current = await mailbox.IndexAsync();
-            response = uid == 1 && ReferenceEquals(sentIndex,current) ? unchanged : current;
-            sentIndex = current;
+            Console.Error.WriteLine($"stage={stage} elapsed_ms={timer.ElapsedMilliseconds} error={error.GetType().Name} retry_ms={retryMs}");
+            await Task.Delay(retryMs);
+            retryMs = Math.Min(8000, retryMs * 2);
         }
-        else response = mailbox.Fetch(validity,uid);
-        BinaryPrimitives.WriteUInt32BigEndian(frame, (uint)response.Length);
-        if (response.Length <= frame.Length-4)
+    }
+
+    async Task ServeRelayAsync()
+    {
+        using var client = new TcpClient { NoDelay=true };
+        stage = "connect";
+        timer.Restart();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await client.ConnectAsync("127.0.0.1", port, timeout.Token);
+        Console.Error.WriteLine($"stage=connect elapsed_ms={timer.ElapsedMilliseconds}");
+        stage = "tls";
+        timer.Restart();
+        using var stream = new SslStream(client.GetStream(),false,(_, peer, _, _) =>
+            peer != null && peer.GetRawCertData().AsSpan().SequenceEqual(server.RawData) &&
+            DateTime.Now >= server.NotBefore && DateTime.Now <= server.NotAfter);
+        await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions {
+            TargetHost = "localhost", ClientCertificates = [reader], EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+        }, timeout.Token);
+        Console.Error.WriteLine($"stage=tls elapsed_ms={timer.ElapsedMilliseconds}");
+        stage = "rpc";
+        timer.Restart();
+        Console.Error.WriteLine("Reader connected. Keep this process running.");
+        // IndexAsync returns the same immutable buffer until a generation changes.
+        byte[]? sentIndex = null;
+        byte[] unchanged = [1];
+        // Distinguish protocol 2 from the legacy one-byte ping reply.
+        byte[] ready = [0x82];
+        var request = new byte[8];
+        var frame = new byte[16*1024];
+        while (true)
         {
-            response.CopyTo(frame.AsMemory(4));
-            try { await stream.WriteAsync(frame.AsMemory(0,response.Length+4)); }
-            finally { Array.Clear(frame,4,response.Length); }
-        }
-        else
-        {
-            await stream.WriteAsync(frame.AsMemory(0,4));
-            await stream.WriteAsync(response);
+            using (var idle = new CancellationTokenSource())
+            {
+                if (reconnect) idle.CancelAfter(TimeSpan.FromMinutes(3));
+                await stream.ReadExactlyAsync(request, idle.Token);
+            }
+            retryMs = 500;
+            uint validity = BinaryPrimitives.ReadUInt32BigEndian(request);
+            uint uid = BinaryPrimitives.ReadUInt32BigEndian(request.AsSpan(4));
+            ReadOnlyMemory<byte> response;
+            if (validity == 0 && uid == 2)
+            {
+                response = ready;
+            }
+            else if (validity == 0 && uid <= 1)
+            {
+                var current = await mailbox.IndexAsync();
+                response = uid == 1 && ReferenceEquals(sentIndex,current) ? unchanged : current;
+                sentIndex = current;
+            }
+            else
+            {
+                try { response = mailbox.Fetch(validity,uid); }
+                catch (Exception error) when (error is IOException or InvalidDataException or FormatException or
+                    Microsoft.Data.Sqlite.SqliteException or UnauthorizedAccessException)
+                {
+                    Console.Error.WriteLine($"stage=fetch error={error.GetType().Name}");
+                    response = default;
+                }
+                if (!response.IsEmpty)
+                {
+                    // Protocol 2 binds exact wire length and SHA-256 even for a pinned unresolved view.
+                    BinaryPrimitives.WriteUInt32BigEndian(frame, checked((uint)response.Length + 32));
+                    System.Security.Cryptography.SHA256.HashData(response.Span, frame.AsSpan(4,32));
+                    using var writeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(80));
+                    await stream.WriteAsync(frame.AsMemory(0,36), writeTimeout.Token);
+                    await stream.WriteAsync(response, writeTimeout.Token);
+                    continue;
+                }
+            }
+            using var sendTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(80));
+            BinaryPrimitives.WriteUInt32BigEndian(frame, (uint)response.Length);
+            if (response.Length <= frame.Length-4)
+            {
+                response.CopyTo(frame.AsMemory(4));
+                try { await stream.WriteAsync(frame.AsMemory(0,response.Length+4), sendTimeout.Token); }
+                finally { Array.Clear(frame,4,response.Length); }
+            }
+            else
+            {
+                await stream.WriteAsync(frame.AsMemory(0,4), sendTimeout.Token);
+                await stream.WriteAsync(response, sendTimeout.Token);
+            }
+            // Advance due catalog work even between syncs. Acknowledge the
+            // heartbeat first and keep publication on the single RPC owner.
+            if (validity == 0 && uid == 2 && mailbox is Mailbox)
+                await mailbox.IndexAsync();
         }
     }
 }
@@ -104,7 +166,6 @@ catch (EmptyMailboxException)
 }
 catch (Exception error)
 {
-    if (error is AuthenticationException) Console.Error.WriteLine(error.InnerException?.Message ?? error.Message);
     Console.Error.WriteLine($"Reader stopped ({error.GetType().Name}). Check the catalog, account binding and Docker service.");
     return 1;
 }

@@ -138,9 +138,24 @@ func (s *session) Search(kind imapserver.NumKind, c *imap.SearchCriteria, _ *ima
 	}
 	for _, r := range ranges {
 		for i := r.lo; i < r.hi; i++ {
-			m := s.view.Items[i]
-			found := inDates(m.Arrived, c.Since, c.Before) && inDates(m.Sent, c.SentSince, c.SentBefore) &&
-				(c.Larger == 0 || m.Size > c.Larger) && (c.Smaller == 0 || m.Size < c.Smaller)
+			m := s.view.Items[i].metadata()
+			if !inDates(m.Arrived, c.Since, c.Before) || !inDates(m.Sent, c.SentSince, c.SentBefore) {
+				continue
+			}
+			if m.State == "unresolved" && (c.Larger != 0 || c.Smaller != 0) {
+				select {
+				case payloadSlot <- struct{}{}:
+					data, err := s.data.Payload(s.view.Validity, m)
+					<-payloadSlot
+					if err != nil {
+						return nil, reject("Source unavailable, retry")
+					}
+					m.Size = int64(len(data))
+				default:
+					return nil, reject("Reader busy")
+				}
+			}
+			found := (c.Larger == 0 || m.Size > c.Larger) && (c.Smaller == 0 || m.Size < c.Smaller)
 			if !found {
 				continue
 			}
@@ -245,21 +260,28 @@ func (idx *index) spans(set imap.NumSet) []span {
 	return out
 }
 
+var unavailable = reject("Source changed or unavailable, retry")
+
 func (s *session) Fetch(w *imapserver.FetchWriter, set imap.NumSet, o *imap.FetchOptions) error {
+	var failed error
 	for _, r := range s.view.spans(set) {
 		for i := r.lo; i < r.hi; i++ {
-			if err := s.fetchOne(w, uint32(i+1), s.view.Items[i], o); err != nil {
+			if err := s.fetchOne(w, uint32(i+1), s.view.Items[i].metadata(), o); err != nil {
+				if err == unavailable {
+					failed = err
+					continue
+				}
 				return err
 			}
 		}
 	}
-	return nil
+	return failed
 }
 
 func (s *session) fetchOne(w *imapserver.FetchWriter, seq uint32, m item, o *imap.FetchOptions) error {
 	var data []byte
 	var envelope *imap.Envelope
-	if o.Envelope || o.BodyStructure != nil || len(o.BodySection) > 0 {
+	if (o.RFC822Size && m.State == "unresolved") || o.Envelope || o.BodyStructure != nil || len(o.BodySection) > 0 {
 		select {
 		case payloadSlot <- struct{}{}:
 			defer func() { <-payloadSlot }()
@@ -269,8 +291,9 @@ func (s *session) fetchOne(w *imapserver.FetchWriter, seq uint32, m item, o *ima
 		var err error
 		data, err = s.data.Payload(s.view.Validity, m)
 		if err != nil {
-			return reject("Source changed or unavailable")
+			return unavailable
 		}
+		m.Size = int64(len(data))
 		if o.Envelope {
 			header, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(data)))
 			if err != nil {

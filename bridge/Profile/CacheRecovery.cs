@@ -21,7 +21,8 @@ public static partial class ProfileRecovery
         => RecoverCachedHtml(root, record, File.OpenRead, token, index);
 
     internal static RecoveryResult RecoverCachedHtml(string root, ProfileRecord record,
-        Func<string, FileStream> open, CancellationToken token = default, AttachmentIndex? index = null)
+        Func<string, FileStream> open, CancellationToken token = default, AttachmentIndex? index = null,
+        Func<AttachmentIndex>? onMissingAttachment = null)
     {
         token.ThrowIfCancellationRequested();
         if (record.Ambiguous || record.FolderChain == null || record.NativeSources > 1 ||
@@ -99,6 +100,7 @@ public static partial class ProfileRecovery
                     try { item = Load(file.Path, file.Kind); }
                     catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
                     {
+                        index ??= onMissingAttachment?.Invoke();
                         var alternate = index?.Lookup(root, file.BlockId);
                         if (alternate == null) throw;
                         item = Load(alternate, file.Kind);
@@ -170,6 +172,8 @@ public static partial class ProfileRecovery
             var wire = output.ToArray();
             return new(RecoveryIssue.None)
             {
+                CatalogEnvelope = cache.TransportHeaders.IsEmpty,
+                CacheDate = check.Date,
                 Reconstructed = true,
                 Mime = wire,
                 ExpectedParts = expected.Count,

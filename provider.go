@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -9,24 +10,35 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
 )
 
+type binding struct {
+	digest [sha256.Size]byte
+	size   int64
+}
+
 type item struct {
-	UID     imap.UID
-	Arrived int64
-	Sent    int64
-	Digest  string
-	Size    int64
-	Folder  string
+	// Shared by sessions pinned to this generation. Never retain the payload.
+	resolved *atomic.Pointer[binding]
+	State    string
+	UID      imap.UID
+	Arrived  int64
+	Sent     int64
+	Digest   string
+	Size     int64
+	Folder   string
 }
 type index struct {
+	Version     int
 	Validity    uint32
 	Next        imap.UID
 	Items       []item
@@ -50,6 +62,15 @@ func (s fixtureSource) Index() (*index, error) {
 }
 func (s fixtureSource) Payload(_ uint32, _ item) ([]byte, error) { return s.Read() }
 
+func (m item) metadata() item {
+	if m.resolved != nil {
+		if b := m.resolved.Load(); b != nil {
+			m.Size, m.Digest, m.State = b.size, hex.EncodeToString(b.digest[:]), "verified"
+		}
+	}
+	return m
+}
+
 // Build one immutable directory per generation. Keep each folder ordered by UID.
 // An open session pins only its selected folder when the reader publishes a change.
 func (idx *index) partition() {
@@ -65,6 +86,9 @@ func (idx *index) partition() {
 	}
 	sort.Strings(idx.names)
 	for _, m := range idx.Items {
+		if m.State == "unresolved" {
+			m.resolved = new(atomic.Pointer[binding])
+		}
 		box := idx.folders[m.Folder]
 		box.Items = append(box.Items, m)
 	}
@@ -73,11 +97,76 @@ func (idx *index) partition() {
 
 // One outbound connection from the Mac. Serialize requests, never persist payloads.
 // Each request is a pair of big-endian uint32s (validity, uid). Zero requests
-// the current index. Responses are length-prefixed. Zero length means stale.
+// the current index. (0,2) requires the v2 readiness marker 0x82.
+// Responses are length-prefixed. Nonempty FETCH replies start with SHA-256.
+// Zero length means stale.
+type readerStatus int32
+
+const (
+	readerWaiting readerStatus = iota
+	readerChecking
+	readerReady
+	readerUnavailable
+)
+
+func (status readerStatus) String() string {
+	switch status {
+	case readerChecking:
+		return "checking-reader"
+	case readerReady:
+		return "ready"
+	case readerUnavailable:
+		return "reader-unavailable"
+	default:
+		return "waiting-for-reader"
+	}
+}
+
+const (
+	readerHandshakeTimeout = 5 * time.Second
+	readerReadyTimeout     = 2 * time.Second
+	readerRequestTimeout   = 90 * time.Second
+)
+
 type remote struct {
-	mu     sync.Mutex
-	conn   net.Conn
-	cached *index
+	mu        sync.Mutex
+	conn      net.Conn
+	cached    *index
+	committed *index
+	status    atomic.Int32
+}
+
+func (r *remote) setStatus(status readerStatus) {
+	previous := readerStatus(r.status.Swap(int32(status)))
+	if previous != status {
+		log.Printf("reader stage=readiness status=%s", status)
+	}
+}
+
+func (r *remote) readiness() readerStatus {
+	if r.mu.TryLock() {
+		defer r.mu.Unlock()
+		if r.conn != nil {
+			reply, err := r.exchangeLockedTimeout(0, 2, 1, readerReadyTimeout)
+			status := readerUnavailable
+			if err == nil && len(reply) == 1 && reply[0] == 0x82 {
+				status = readerReady
+			}
+			r.setStatus(status)
+		}
+	}
+	return readerStatus(r.status.Load())
+}
+
+func (r *remote) attach(conn net.Conn) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.conn != nil {
+		r.conn.Close()
+	}
+	r.cached = nil
+	r.conn = conn
+	r.setStatus(readerChecking)
 }
 
 func (r *remote) listen(cert tls.Certificate, address string) error {
@@ -94,76 +183,143 @@ func (r *remote) listen(cert tls.Certificate, address string) error {
 	}
 	go func() {
 		for {
+			started := time.Now()
 			conn, err := ln.Accept()
 			if err != nil {
+				log.Printf("reader stage=accept duration=%s error=%T", time.Since(started).Round(time.Millisecond), err)
 				return
 			}
-			conn.SetDeadline(time.Now().Add(5 * time.Second))
-			if conn.(*tls.Conn).Handshake() != nil {
+			started = time.Now()
+			if err = conn.SetDeadline(time.Now().Add(readerHandshakeTimeout)); err == nil {
+				err = conn.(*tls.Conn).Handshake()
+			}
+			if err != nil {
+				log.Printf("reader stage=handshake duration=%s error=%T", time.Since(started).Round(time.Millisecond), err)
 				conn.Close()
 				continue
 			}
-			r.mu.Lock()
-			if r.conn != nil {
-				r.conn.Close()
+			if err = conn.SetDeadline(time.Time{}); err != nil {
+				log.Printf("reader stage=handshake-clear-deadline duration=%s error=%T", time.Since(started).Round(time.Millisecond), err)
+				conn.Close()
+				continue
 			}
-			r.cached = nil
-			r.conn = conn
-			r.mu.Unlock()
+			log.Printf("reader stage=handshake duration=%s error=<nil>", time.Since(started).Round(time.Millisecond))
+			r.attach(conn)
 		}
 	}()
 	return nil
 }
 
+func writeRequest(writer io.Writer, request []byte) error {
+	for len(request) > 0 {
+		n, err := writer.Write(request)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		request = request[n:]
+	}
+	return nil
+}
+
+func (r *remote) disconnectLocked(conn net.Conn, stage string, started time.Time, err error) {
+	log.Printf("reader stage=%s duration=%s error=%T", stage, time.Since(started).Round(time.Millisecond), err)
+	conn.Close()
+	if r.conn == conn {
+		r.conn = nil
+		r.cached = nil
+		r.setStatus(readerUnavailable)
+	}
+}
+
 func (r *remote) exchangeLocked(validity uint32, uid imap.UID, limit uint32) ([]byte, error) {
+	return r.exchangeLockedTimeout(validity, uid, limit, readerRequestTimeout)
+}
+
+func (r *remote) exchangeLockedTimeout(validity uint32, uid imap.UID, limit uint32, timeout time.Duration) ([]byte, error) {
 	c := r.conn
 	if c == nil {
 		return nil, stale
 	}
-	c.SetDeadline(time.Now().Add(90 * time.Second))
+	started := time.Now()
+	if err := c.SetDeadline(time.Now().Add(timeout)); err != nil {
+		r.disconnectLocked(c, "deadline", started, err)
+		return nil, stale
+	}
 	var request [8]byte
 	binary.BigEndian.PutUint32(request[:4], validity)
 	binary.BigEndian.PutUint32(request[4:], uint32(uid))
-	var size uint32
-	if _, err := c.Write(request[:]); err == nil && binary.Read(c, binary.BigEndian, &size) == nil && size <= limit {
-		if size == 0 {
-			return nil, stale
-		}
-		data := make([]byte, size)
-		if _, err := io.ReadFull(c, data); err == nil {
-			return data, nil
-		}
+	if err := writeRequest(c, request[:]); err != nil {
+		r.disconnectLocked(c, "write", started, err)
+		return nil, stale
 	}
-	c.Close()
-	r.conn = nil
-	r.cached = nil
-	return nil, stale
+	var size uint32
+	if err := binary.Read(c, binary.BigEndian, &size); err != nil {
+		r.disconnectLocked(c, "read-header", started, err)
+		return nil, stale
+	}
+	if size > limit {
+		r.disconnectLocked(c, "read-limit", started, stale)
+		return nil, stale
+	}
+	if size == 0 {
+		return nil, stale
+	}
+	data := make([]byte, size)
+	if _, err := io.ReadFull(c, data); err != nil {
+		r.disconnectLocked(c, "read-payload", started, err)
+		return nil, stale
+	}
+	return data, nil
 }
 
 func (r *remote) Index() (*index, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// (0,1) asks whether the last successfully decoded index is still current.
-	// A new connection always starts with an unconditional (0,0) request.
+	return r.indexLocked()
+}
+
+func (r *remote) indexLocked() (result *index, err error) {
+	if r.conn == nil {
+		return nil, stale
+	}
+	defer func() {
+		if err != nil {
+			r.setStatus(readerUnavailable)
+		} else {
+			r.setStatus(readerReady)
+		}
+	}()
+	// The committed snapshot survives reconnects; the active cache does not.
+	snapshot := r.cached
+	if snapshot == nil {
+		snapshot = r.committed
+	}
 	var conditional imap.UID
-	if r.cached != nil {
+	if snapshot != nil {
 		conditional = 1
 	}
 	raw, err := r.exchangeLocked(0, conditional, 32<<20)
 	if err == nil && conditional == 1 && len(raw) == 1 && raw[0] == 1 {
-		return r.cached, nil
+		r.cached = snapshot
+		return snapshot, nil
 	}
 	r.cached = nil
 	if err != nil {
 		return nil, err
 	}
 	var idx index
-	if json.Unmarshal(raw, &idx) != nil || idx.Validity == 0 || idx.Next == 0 {
+	if json.Unmarshal(raw, &idx) != nil || idx.Version != 2 || idx.Validity == 0 || idx.Next == 0 {
 		return nil, stale
 	}
 	var last imap.UID
 	for _, m := range idx.Items {
-		if m.UID <= last || m.UID >= idx.Next || len(m.Digest) != 64 || m.Size <= 0 || m.Size > 64<<20 || m.Folder == "" {
+		_, digestErr := hex.DecodeString(m.Digest)
+		verified := m.State == "verified" && len(m.Digest) == 64 && digestErr == nil && m.Size > 0 && m.Size <= 64<<20
+		unresolved := m.State == "unresolved" && m.Digest == "" && m.Size == 0
+		if m.UID <= last || m.UID >= idx.Next || (!verified && !unresolved) || m.Folder == "" {
 			return nil, stale
 		}
 		last = m.UID
@@ -171,20 +327,34 @@ func (r *remote) Index() (*index, error) {
 	idx.partition()
 	if idx.Conditional {
 		r.cached = &idx
+		r.committed = &idx
+	} else {
+		r.committed = nil
 	}
 	return &idx, nil
 }
 
 func (r *remote) Payload(validity uint32, m item) ([]byte, error) {
 	r.mu.Lock()
-	data, err := r.exchangeLocked(validity, m.UID, uint32(m.Size))
+	limit := uint32(m.Size)
+	if m.State == "unresolved" {
+		limit = 64 << 20
+	}
+	frame, err := r.exchangeLocked(validity, m.UID, limit+sha256.Size)
 	r.mu.Unlock()
-	if err != nil || int64(len(data)) != m.Size {
+	if err != nil || len(frame) <= sha256.Size {
 		return nil, stale
 	}
+	data := frame[sha256.Size:]
 	sum := sha256.Sum256(data)
-	if !strings.EqualFold(hex.EncodeToString(sum[:]), m.Digest) {
+	if !bytes.Equal(sum[:], frame[:sha256.Size]) || (m.State != "unresolved" && (int64(len(data)) != m.Size || !strings.EqualFold(hex.EncodeToString(sum[:]), m.Digest))) {
 		return nil, errors.New("source revision changed")
+	}
+	if m.resolved != nil {
+		b := binding{digest: sum, size: int64(len(data))}
+		if !m.resolved.CompareAndSwap(nil, &b) && *m.resolved.Load() != b {
+			return nil, stale
+		}
 	}
 	return data, nil
 }

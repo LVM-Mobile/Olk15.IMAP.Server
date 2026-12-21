@@ -22,6 +22,8 @@ public sealed class RecoveryResult
     public int? ExpectedParts { get; internal set; }
     public int EmbeddedParts { get; internal set; }
     public int DetachedParts { get; internal set; }
+    internal bool CatalogEnvelope { get; init; }
+    internal DateTimeOffset CacheDate { get; init; }
     public bool Reconstructed { get; internal set; }
     public string? Revision { get; internal set; }
     public string? OutputSha256 { get; internal set; }
@@ -96,7 +98,8 @@ public static partial class ProfileRecovery
         => Recover(dataRoot, record, allowReconstruction, expectedRevision, token, File.OpenRead);
 
     internal static RecoveryResult Recover(string dataRoot, ProfileRecord record, bool allowReconstruction,
-        string? expectedRevision, CancellationToken token, Func<string,FileStream> open, bool live = false)
+        string? expectedRevision, CancellationToken token, Func<string,FileStream> open, bool live = false,
+        Func<AttachmentIndex>? onMissingAttachment = null)
     {
         token.ThrowIfCancellationRequested();
         var result = new RecoveryResult(RecoveryIssue.None);
@@ -114,7 +117,7 @@ public static partial class ProfileRecovery
             hash.AppendData(bytes);
         }
 
-        Olk15Item Load(string relative, Olk15Kind kind)
+        Olk15Item Load(string relative, Olk15Kind kind, string? blockId = null)
         {
             token.ThrowIfCancellationRequested();
             string path = Resolve(dataRoot, relative, kind);
@@ -153,7 +156,7 @@ public static partial class ProfileRecovery
             foreach (var file in record.Files)
             {
                 Append(System.Text.Encoding.ASCII.GetBytes(file.BlockId));
-                var item = Load(file.Path, file.Kind);
+                var item = Load(file.Path, file.Kind, file.BlockId);
                 if (file.BlockId.Length == 40 && item.BlockId != file.BlockId)
                     throw new Rejected(RecoveryIssue.IdentityMismatch);
                 if (file.Kind == Olk15Kind.MessageSource) source = item;
@@ -335,6 +338,12 @@ public static partial class ProfileRecovery
             Check(1);
             base.WriteByte(value);
         }
+    }
+
+    internal static string? CandidatePath(string root, string relative, Olk15Kind kind)
+    {
+        try { return Resolve(root, relative, kind); }
+        catch (Exception e) when (Classify(e) != null) { return null; }
     }
 
     private static string Resolve(string root, string relative, Olk15Kind kind)

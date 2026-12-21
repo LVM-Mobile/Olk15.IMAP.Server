@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 
+from desktop import find_docker
+
 project = Path(__file__).resolve().parent
 label = "local.olk15.desktop-reader"
 domain = f"gui/{os.getuid()}"
@@ -15,11 +17,14 @@ plist = Path.home() / "Library/LaunchAgents" / f"{label}.plist"
 
 def job():
     paths = []
-    for program in ("docker", "dotnet"):
-        binary = shutil.which(program)
-        if not binary:
-            sys.exit(f"Missing {program}")
-        paths.append(str(Path(binary).parent))
+    try:
+        paths.append(str(Path(find_docker()).parent))
+    except FileNotFoundError as error:
+        sys.exit(str(error))
+    binary = shutil.which("dotnet")
+    if not binary:
+        sys.exit("Missing dotnet")
+    paths.append(str(Path(binary).parent))
     log = str(project / ".local/desktop-agent.log")
     return {
         "Label": label,

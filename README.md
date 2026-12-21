@@ -98,6 +98,17 @@ ownership. Realignment candidates are tried in memory against surviving Base64
 data. They are never published or written back. An unchanged framing result
 does not establish the presence of a valid Date or Message-ID.
 
+### Live recovery inventory on macOS
+
+Build the separate inventory bridge with
+`dotnet build bridge -c Release -o .local/inventory-build`. With the configured
+Desktop container running and its account already approved, run
+`python3 desktop.py --inventory`. This uses a temporary private SQLite backup,
+reads external files in place and prints aggregate JSON. Progress goes to
+stderr. The scan does not publish mail or open the IMAP UID ledger. Allow
+space for a catalog copy. External files can change during the scan, so
+counts describe recovery candidates and cannot guarantee completeness.
+
 ### Offline recovery inventory
 
 Run on macOS with a trusted, static test fixture. This command builds separately
@@ -238,11 +249,33 @@ Cancel to pause until the next container restart. The reader remembers the
 choice for that catalog and account setting under `.local/live/`. To choose
 another account, recreate the container with its explicit numeric ID.
 
-Stop the container to disconnect. The agent stays idle while Docker is
-unavailable, starts at login, and reconnects when the container comes back.
-It does not start Docker or containers. Use `.local/desktop-agent.log` for
-diagnostics and `python3 install_agent.py --remove` to uninstall. Reinstall
-after moving the project. The manual launcher is an alternative to the agent.
+The agent starts at login and watches the container. A brief stop or Docker
+restart disconnects IMAP, but the Mac reader keeps its index in memory for up
+to 30 seconds. When the same container returns in that window, the relay
+reconnects without a new scan. A longer stop, a replacement container, or a
+reader exit starts a metadata reconciliation against the saved ledger. If the initial scan finds no eligible mail,
+the agent retries automatically.
+
+Docker Desktop reports the container healthy once the reader is ready. Run
+`docker exec olk15.imap.server /imap reader-status` to check directly. The
+readiness check uses a loopback-only container endpoint and a small message
+over the existing authenticated reader channel. The reader advances due metadata refreshes after acknowledging the ping.
+The agent log at `.local/desktop-agent.log` records indexing and reconnects.
+
+The agent finds the Docker Desktop CLI even when its directory is missing
+from the login agent's PATH. It does not start Docker or containers. Use
+`python3 install_agent.py --remove` to uninstall. Reinstall after moving
+the project. The manual launcher is an alternative to the agent.
+
+When upgrading an older Desktop deployment, rebuild the image and the Mac
+bridge together, then recreate the container with its existing settings.
+If verified-cache recovery is enabled, rebuild the verified bridge too:
+
+```sh
+make desktop-image
+dotnet build bridge -c Release
+dotnet build bridge -c Release -o bridge/bin/verified  # Only for verified cache
+```
 
 ### Manual reader
 
@@ -250,12 +283,79 @@ If the account ID is unknown, leave it unset, start the container and run
 `python3 desktop.py --probe` on the Mac. Use `python3 desktop.py --account ID`
 with the selected number. If the ID is already configured, use
 `python3 desktop.py`. Append the container name if you chose a different name.
-Keep this process running during synchronization. Restart it after a container
-restart. Each profile and account has a separate desktop UID ledger.
+Keep this process running during synchronization. The relay retries after a restart of the same container. Each profile and account has a separate desktop UID ledger.
 
 The reader channel runs through `docker exec -i` with mutual TLS and no
 published reader port. Use `python3 integration.py --desktop` to verify the
 current image with an isolated generated catalog and temporary credentials.
+
+### Metadata startup and deferred reads
+
+Build the proxy and both Mac bridge variants together. Protocol 2 carries a
+state per descriptor. An unresolved row has no known wire size or digest.
+LIST, EXAMINE, UID, flags and internal dates use the published directory.
+A size filter or RFC822.SIZE may require the first content read. BODY,
+BODYSTRUCTURE and ENVELOPE request content for the selected UID. The bridge
+checks source evidence and binds exact length and SHA-256 in a transaction.
+The proxy checks the entire response before starting the IMAP literal.
+
+The Mac ledger holds metadata only. Back it up with the reader stopped before
+trying the upgrade on a fixture. To roll back the fixture, stop the reader and
+restore that copy and the matching proxy and bridge binaries together. Never
+reuse a rolled-back UID sequence with clients that observed later generations.
+
+On warm startup the reader matches the saved index against one protected
+catalog capture. It reuses existing evidence and checks it on FETCH. New
+record IDs and recent sent dates take priority over older unpublished rows.
+Desktop heartbeats advance completed refreshes between syncs. A complete refresh can remove rows. A failed refresh retains the last
+committed view. Missing files and unsupported messages can appear as candidates.
+A failed FETCH returns NO. Retry the UID, then reselect and check for a new
+UID if the source changed. A successful FETCH confirms delivery only. Verify
+the archive independently.
+
+Attachment discovery starts only on a missing direct attachment with a block
+ID. One background worker checkpoints paths, block IDs and file stamps beside
+the ledger in a .blocks database. It rechecks coverage before using unique
+matches. Retry while the job runs. Direct references remain available.
+Run `dotnet build bridge` and `python3 test_fast_processing.py` on macOS for
+the generated relay fixtures. Add `--scale` for the larger inventory runs.
+See [fixture results and limitations](docs/FastProcessing.md).
+
+In a synthetic sync with MailArchiver 2612.1, Quick Sync archived an older
+message when the bridge first published it. MailArchiver skipped a changed
+version with the same Message-ID, subject, and sent date even after the
+bridge assigned a new UID.
+
+### Verified cache folders (optional)
+
+Recovery is off by default. Keep the approved container running while changing
+the setting. Build the separate Mac bridge once, then enable it for that
+profile and account.
+
+```sh
+dotnet build bridge -c Release -o bridge/bin/verified
+python3 desktop.py --verified-cache on
+```
+
+Restart the container in Docker Desktop to apply. Keep `OLK15_RECONSTRUCT`
+set to `true`. Wait for `Reader connected` in `.local/desktop-agent.log`
+before syncing. To disable, run `python3 desktop.py --verified-cache off`
+and restart. Disabling hides recovery folders and retires their UIDs on the
+next successful reconciliation. Existing archived copies remain intact.
+
+The fixture trial places new candidates in `Recovered/Cache`. Existing
+`Recovered/TransportHeaders` and `Recovered/CatalogEnvelope` assignments
+remain stable. Verify folder selection and Quick and Full Sync in disposable
+MailArchiver before deploying this trial. Only records with zero native sources
+qualify. Failed native reads never switch to cached HTML. The projection
+preserves Message-ID and includes `X-Olk15-Recovery: cached-html`. A catalog
+envelope also carries `X-Olk15-Envelope: catalog`.
+It cannot recover original transport bytes or prove that Outlook downloaded
+every MIME alternative. Archiving a projection may cause a later original
+with the same Message-ID to be skipped. Partial recovery stays disabled.
+
+With both Release and verified builds installed, run
+`python3 test_verified_cache.py` for the isolated IMAPS regression test.
 
 ## Connect a profile
 
@@ -278,15 +378,15 @@ dotnet bridge/bin/Release/net10.0/Bridge.dll "$catalog" 1 --reconstruct
 Omit `--reconstruct` to allow only unchanged MIME. The reader reports eligible and
 withheld counts before connecting. A missing reader, a failed scan or zero
 eligible messages cannot silently present a successful empty inventory.
-An initial scan with zero eligible messages pauses the automatic reader until
-the next container restart. The previous UID ledger is preserved.
+The automatic reader retries an empty initial catalog. The previous UID ledger is preserved.
 
 For a single complete native source, the live reader checks the unique catalog
 ownership, classic block ID, download status, Message-ID and MIME structure.
 A missing cache file is allowed for this case. Existing caches must still match.
 Mixed, related and alternative bodies are supported. CR-only normalization
 requires reconstruction enabled and matching headers, decoded body and resource
-hashes. Unlinked sources and cached HTML projections stay out of live mode.
+hashes. Unlinked sources stay excluded. For direct use of the verified build,
+append `--verified-cache` after `--reconstruct` to opt into cache recovery.
 
 | Mail-Archiver setting | Live value |
 | --- | --- |

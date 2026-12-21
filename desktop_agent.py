@@ -44,10 +44,17 @@ def main(name):
         signal.signal(sig, request_stop)
     active, child, state = None, None, None
     backoff, retry_at = POLL_INTERVAL, 0.0
+    docker_missing = False
     try:
         while not stopping.is_set():
             try:
                 latest = generation(name)
+                docker_missing = False
+            except FileNotFoundError:
+                if not docker_missing:
+                    log.warning("Docker CLI not found. Waiting for Docker Desktop.")
+                docker_missing = True
+                latest = None
             except (subprocess.SubprocessError, OSError):
                 latest = None
             eligible = latest is not None
@@ -55,30 +62,31 @@ def main(name):
                 log.info("Watching container %s", "running" if eligible else "idle")
                 state = eligible
             if latest != active:
-                if child is not None:
-                    terminate(child)
-                    child = None
                 active = latest
                 backoff, retry_at = POLL_INTERVAL, 0.0
-            if active is not None:
-                if child is not None and child.poll() is not None:
-                    status = child.returncode
-                    child = None
-                    log.warning("Reader exited (%s), retrying in %ss", status, backoff)
+            if child is not None and child.poll() is not None:
+                status = child.returncode
+                child = None
+                if active is not None and status != 0:
+                    delay = MAX_BACKOFF if status == 3 else backoff
+                    if status == 3:
+                        log.info("No eligible mail yet. Retrying in %ss.", delay)
+                    else:
+                        log.warning("Reader exited (%s), retrying in %ss", status, delay)
+                    retry_at = time.monotonic() + delay
+                    backoff = min(backoff * 2, MAX_BACKOFF)
+            if active is not None and child is None and not stopping.is_set() and time.monotonic() >= retry_at:
+                try:
+                    child = subprocess.Popen(
+                        [sys.executable, "-u", "desktop.py", "--automatic", name],
+                        cwd=ROOT, start_new_session=True,
+                    )
+                except (subprocess.SubprocessError, OSError):
+                    log.warning("Reader start failed, retrying in %ss", backoff)
                     retry_at = time.monotonic() + backoff
                     backoff = min(backoff * 2, MAX_BACKOFF)
-                if child is None and not stopping.is_set() and time.monotonic() >= retry_at:
-                    try:
-                        child = subprocess.Popen(
-                            [sys.executable, "-u", "desktop.py", "--automatic", active[0]],
-                            cwd=ROOT, start_new_session=True,
-                        )
-                    except (subprocess.SubprocessError, OSError):
-                        log.warning("Reader start failed, retrying in %ss", backoff)
-                        retry_at = time.monotonic() + backoff
-                        backoff = min(backoff * 2, MAX_BACKOFF)
-                    else:
-                        log.info("Reader started")
+                else:
+                    log.info("Reader started")
             stopping.wait(POLL_INTERVAL)
     finally:
         if child is not None:

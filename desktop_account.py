@@ -15,9 +15,13 @@ def dialog(source, *values):
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def select_account(catalog, configured, command, started):
+def account_file(catalog, configured):
     key = hashlib.sha256(f"{catalog}\n{configured or ''}".encode()).hexdigest()
-    choice = home / f"account-{key}"
+    return home / f"account-{key}"
+
+
+def select_account(catalog, configured, command, started):
+    choice = account_file(catalog, configured)
     if choice.exists():
         return int(choice.read_text())
 

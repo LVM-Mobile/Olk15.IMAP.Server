@@ -93,6 +93,27 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def test_live_snapshot_matches_offline_counts(self):
+        self.linked_cache([1], [descriptor(1, b"image@secret.test")])
+        expected = self.invoke("1")
+        catalog = self.root / "Outlook.sqlite"
+        (self.root / "Outlook.copy.sqlite").rename(catalog)
+        with contextlib.closing(sqlite3.connect(catalog)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("UPDATE Mail SET Message_HasAttachment=1")
+            db.commit()
+            before = {p.name: p.read_bytes() for p in (catalog, Path(str(catalog) + "-wal"))}
+            result = subprocess.run(["dotnet", bridge, "--inventory-live", self.root, "1"],
+                                    cwd=self.root, capture_output=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            actual = json.loads(result.stdout)
+            self.assertEqual(actual["NativeOutcomes"], expected["NativeOutcomes"])
+            self.assertEqual(actual["NoSourceMissingFiles"]["AttachmentFlag"], {"Flagged": 1})
+            self.assertEqual(before, {p.name: p.read_bytes() for p in (catalog, Path(str(catalog) + "-wal"))})
+            self.assertFalse((self.root / ".local").exists())
+            for marker in (b"secret", str(self.root).encode(), b".olk15Message"):
+                self.assertNotIn(marker, result.stdout + result.stderr)
+
     def test_inventory(self):
         for i in range(1, 10):
             path = f"Messages/{i}.olk15Message"

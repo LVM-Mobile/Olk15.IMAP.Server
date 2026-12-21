@@ -44,6 +44,12 @@ func main() {
 		health()
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "reader-status" {
+		if !checkReaderStatus() {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "relay" {
 		relay()
 		return
@@ -70,6 +76,11 @@ func main() {
 		reader := &remote{}
 		if err := reader.listen(cert, address); err != nil {
 			log.Fatal("Reader channel unavailable")
+		}
+		if os.Args[1] == "desktop" {
+			if err := listenReaderStatus(reader); err != nil {
+				log.Fatal("Reader readiness listener unavailable")
+			}
 		}
 		src = reader
 	} else if len(os.Args) == 1 {

@@ -29,10 +29,8 @@ internal sealed class RecoveryInventory
         }
     }
 
-    internal static RecoveryInventory Scan(string root, long? account, CancellationToken token)
+    internal static RecoveryInventory Scan(string root, string catalog, long? account, CancellationToken token, bool progress)
     {
-        string catalog = Path.Combine(root, "Outlook.copy.sqlite");
-        using (LiveFiles.OpenTestFile(catalog)) { }
         var summary = ProfileCatalog.Probe(catalog, token);
         var selected = account.HasValue ? summary.Accounts.Single(a => a.AccountId == account) : summary.Accounts.Single();
         long id = selected.AccountId ?? throw new InvalidDataException();
@@ -48,9 +46,12 @@ internal sealed class RecoveryInventory
         };
         report.NativeOutcomes.Increment("Ambiguous", duplicates);
         report.Evidence.Increment("DuplicateRecordRows", duplicates);
+        long scanned = 0;
         foreach (var record in ProfileCatalog.ReadInventory(catalog, id, token))
         {
             token.ThrowIfCancellationRequested();
+            if (progress && ++scanned % 1000 == 0)
+                Console.Error.WriteLine($"Scanned {scanned} of {selected.Messages} rows");
             if (record.DuplicateRecord) report.Evidence.Increment("DuplicateRecordRows");
             if (record.FolderChain == null) report.Evidence.Increment("InvalidFolderChain");
             if (record.Ambiguous || record.FolderChain == null)

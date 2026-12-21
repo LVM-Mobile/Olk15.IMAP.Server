@@ -49,8 +49,8 @@ func TestConditionalIndexAndStaleConnection(t *testing.T) {
 	defer a.Close()
 	r := remote{conn: a}
 	frame := func(uid imap.UID) []byte {
-		data, _ := json.Marshal(index{Validity: 7, Next: uid + 1, Conditional: true, Items: []item{
-			{UID: uid, Digest: strings.Repeat("a", 64), Size: 1, Folder: "test"},
+		data, _ := json.Marshal(index{Version: 2, Validity: 7, Next: uid + 1, Conditional: true, Items: []item{
+			{State: "verified", UID: uid, Digest: strings.Repeat("a", 64), Size: 1, Folder: "test"},
 		}})
 		return data
 	}

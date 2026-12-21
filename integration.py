@@ -102,6 +102,35 @@ def generate(db, root, native=False):
     db.execute("DELETE FROM Mail WHERE Record_RecordID=1")
 
 
+def interrupt_client(port, tls, username, password, validity, uid):
+    """Simulate loss of the client path after reading one byte of a literal."""
+    class Interrupted(imaplib.IMAP4_SSL):
+        interrupted = False
+
+        def read(self, size):
+            if size > 1:
+                assert len(super().read(1)) == 1
+                self.interrupted = True
+                self.shutdown()
+                raise ConnectionResetError("fixture client disconnected")
+            return super().read(size)
+
+    client = Interrupted("localhost", port, ssl_context=tls, timeout=15)
+    try:
+        client.login(username, password)
+        assert client.select("Folder-10", readonly=True)[0] == "OK"
+        assert client.response("UIDVALIDITY")[1][0] == validity
+        try:
+            client.uid("FETCH", uid, "(BODY.PEEK[])")
+        except (ConnectionResetError, imaplib.IMAP4.abort):
+            assert client.interrupted
+        else:
+            raise AssertionError("interrupted FETCH succeeded")
+    finally:
+        if not client.interrupted:
+            client.shutdown()
+
+
 def run(root, container, desktop=False):
     username = "fixture-user" if desktop else "archive"
     def port(n):
@@ -113,7 +142,7 @@ def run(root, container, desktop=False):
     catalog = root / "Outlook.sqlite"
     with contextlib.closing(sqlite3.connect(catalog)) as writer:
         generate(writer, root, native=desktop)
-        expected = [1,3,5,13] if desktop else [1,3]
+        expected = [1,3,4,5,7,8,9,10,11,12,13] if desktop else [1,3,4]
         before = (catalog.read_bytes(), Path(str(catalog) + "-wal").read_bytes())
         if desktop:
             result = subprocess.check_output([sys.executable, "desktop.py", "--probe", container],
@@ -127,7 +156,8 @@ def run(root, container, desktop=False):
                                           str(catalog), "1", "--reconstruct"], cwd=root,
                                          env=dict(os.environ, OLK15_BRIDGE_PORT=str(port(19994))))
             try:
-                for _ in range(100):
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline:
                     if proc.poll() is not None:
                         raise RuntimeError("Reader quit unexpectedly")
                     with imaplib.IMAP4_SSL("127.0.0.1", port(19993), ssl_context=tls, timeout=10) as client:
@@ -148,23 +178,40 @@ def run(root, container, desktop=False):
                         assert old == (validity, ids)
                     assert len(ids) == len(expected)
                     for uid, record in zip(ids,expected):
+                        if record not in (1, 3, 5, 13):
+                            assert client.uid("FETCH", uid, "(UID FLAGS INTERNALDATE)")[0] == "OK"
+                            assert client.uid("FETCH", uid, "(BODY.PEEK[])")[0] == "NO"
+                            continue
                         raw = client.uid("FETCH",uid,"(BODY.PEEK[])")[1][0][1]
+                        if record == 1:
+                            first = raw
                         msg = email.message_from_bytes(raw,policy=default)
                         assert msg["Message-ID"] == f"<{record}@test>"
                         if record in (5,13):
                             assert msg.get_body(("plain",)).get_content() == "A B"
                         assert next(msg.iter_attachments()).get_payload(decode=True) == b"abc"
+                    if desktop and attempt == 0:
+                        interrupt_client(port(19993), tls, username, password, validity, ids[0])
+                        assert docker("exec", container, "/imap", "reader-status") == "ready"
+                        with imaplib.IMAP4_SSL("127.0.0.1", port(19993), ssl_context=tls, timeout=15) as retry:
+                            retry.login(username, password)
+                            assert retry.select("Folder-10", readonly=True)[0] == "OK"
+                            assert retry.response("UIDVALIDITY")[1][0] == validity
+                            status, data = retry.uid("FETCH", ids[0], "(RFC822.SIZE BODY.PEEK[])")
+                            assert status == "OK" and data[0][1] == first
+                            assert f"RFC822.SIZE {len(first)}".encode() in data[0][0]
                     if attempt == 1:
                         part = root / "Message Attachments/1.olk15MsgAttachment"
                         part.write_bytes(part.read_bytes()[:-4] + b"eHl6")
                         assert client.uid("FETCH",ids[0],"(BODY.PEEK[])")[0] == "NO"
-                        for _ in range(100):
+                        deadline = time.monotonic() + 90
+                        while time.monotonic() < deadline:
                             assert client.select("Folder-10",readonly=True)[0] == "OK"
                             new = client.uid("SEARCH",None,"ALL")[1][0].split()
                             if new != ids:
                                 break
-                            time.sleep(.1)
-                        assert new[:-1] == ids[1:] and int(new[-1]) > int(ids[-1])
+                            time.sleep(.25)
+                        assert new[:-1] == ids[1:] and int(new[-1]) > int(ids[-1]), (ids, new)
                         assert client.select("Folder-20",readonly=True)[0] == "NO"
             finally:
                 proc.terminate()
