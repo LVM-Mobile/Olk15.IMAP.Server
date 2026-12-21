@@ -113,3 +113,54 @@ func TestConcurrentUnresolvedUID(t *testing.T) {
 		t.Fatal("replacement delivered to stale session")
 	}
 }
+
+func TestRetryResponses(t *testing.T) {
+	for _, test := range []struct {
+		frame string
+		code  imap.ResponseCode
+		text  string
+	}{
+		{"\xc1UnsupportedStructure", "CANNOT", "UID 1: Unsupported message format or MIME structure (UnsupportedStructure)"},
+		{"\xc3InvalidData", "CANNOT", "UID 1: Invalid message data (InvalidData)"},
+		{"\xc2MissingPart", "UNAVAILABLE", "UID 1: A required message part or attachment is missing (MissingPart)"},
+		{"\xc4MissingFile", "UNAVAILABLE", "UID 1: A required source file is missing (MissingFile)"},
+		{"\xc2private\r\n", "UNAVAILABLE", unavailable.Text},
+		{"", "UNAVAILABLE", unavailable.Text},
+	} {
+		reader := scriptedReader(t, []byte(test.frame), 0)
+		data, err := reader.Payload(7, item{UID: 1, State: "unresolved"})
+		got := fetchFailure(err)
+		if data != nil || err == nil || got.Code != test.code || got.Text != test.text {
+			t.Fatalf("unexpected failure for %x: %v", test.frame, got)
+		}
+	}
+}
+
+func TestRetryStats(t *testing.T) {
+	for _, test := range []struct{ data, want string }{
+		{"active=12 due=2", "active=12 due=2"}, {"subject=private", ""}, {"active=1\nuid=22", ""},
+	} {
+		if got := scriptedReader(t, []byte(test.data), 0).retryStats(); got != test.want {
+			t.Fatal("unexpected stats")
+		}
+	}
+}
+
+func TestDetailedFailureFrames(t *testing.T) {
+	for _, test := range []struct {
+		data string
+		want string
+	}{
+		{`{"Issue":"MissingPart","Sent":1546304523,"Attempts":2}`, "UID 1: A required message part or attachment is missing (MissingPart) sent=2019-01-01T04:02:03+03:00"},
+		{`{"Issue":"InvalidData","Sent":null}`, "UID 1: Invalid message data (InvalidData)"},
+		{`{"Issue":"InvalidData","Sent":9223372036854775807}`, "UID 1: Invalid message data (InvalidData)"},
+		{`{"Issue":"private"}`, unavailable.Text},
+	} {
+		reader := scriptedReader(t, []byte(test.data), 1<<31)
+		reader.detailed = true
+		data, err := reader.Payload(7, item{UID: 1, State: "unresolved"})
+		if data != nil || err == nil || fetchFailure(err).Text != test.want {
+			t.Fatalf("unexpected response: %v", fetchFailure(err))
+		}
+	}
+}

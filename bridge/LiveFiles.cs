@@ -127,6 +127,23 @@ internal sealed class LiveFiles
     internal sealed record FileStamp(string Path, int Device, ulong Inode, long Length,
         long MTime, long MTimeNs, long CTime, long CTimeNs)
     {
+        // Relocated attachments are absent from the direct catalog paths. Compare the
+        // actual last-known paths, including missing files, before reusing a failure.
+        internal FileStamp? Current(string root)
+        {
+            if (string.IsNullOrEmpty(Path) || System.IO.Path.IsPathRooted(Path)) return null;
+            string prefix = System.IO.Path.TrimEndingDirectorySeparator(root) + System.IO.Path.DirectorySeparatorChar;
+            try
+            {
+                string full = System.IO.Path.GetFullPath(Path, root);
+                return full.StartsWith(prefix, StringComparison.Ordinal) ? Stamp(root, full) : null;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                return null;
+            }
+        }
+
         internal static bool Matches(string root, FileStamp[]? stamps)
         {
             if (stamps is not { Length: > 0 and <= 4098 }) return false;

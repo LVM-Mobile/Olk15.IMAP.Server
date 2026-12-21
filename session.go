@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
+	"fmt"
 	"log"
 	"sort"
 	"strings"
@@ -64,7 +65,7 @@ func (s *session) Login(name, password string) error {
 func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, _ *imap.ListOptions) error {
 	idx, err := s.data.Index()
 	if err != nil {
-		return reject("Reader unavailable")
+		return unavailable
 	}
 	for _, p := range patterns {
 		if p == "" {
@@ -87,7 +88,7 @@ func (s *session) List(w *imapserver.ListWriter, ref string, patterns []string, 
 func (s *session) mailbox(name string) (*index, error) {
 	idx, err := s.data.Index()
 	if err != nil {
-		return nil, reject("Reader unavailable")
+		return nil, unavailable
 	}
 	if strings.EqualFold(name, "INBOX") {
 		name = "INBOX"
@@ -148,11 +149,11 @@ func (s *session) Search(kind imapserver.NumKind, c *imap.SearchCriteria, _ *ima
 					data, err := s.data.Payload(s.view.Validity, m)
 					<-payloadSlot
 					if err != nil {
-						return nil, reject("Source unavailable, retry")
+						return nil, fetchFailure(err)
 					}
 					m.Size = int64(len(data))
 				default:
-					return nil, reject("Reader busy")
+					return nil, unavailable
 				}
 			}
 			found := (c.Larger == 0 || m.Size > c.Larger) && (c.Smaller == 0 || m.Size < c.Smaller)
@@ -260,22 +261,43 @@ func (idx *index) spans(set imap.NumSet) []span {
 	return out
 }
 
-var unavailable = reject("Source changed or unavailable, retry")
+var unavailable = &imap.Error{Type: imap.StatusResponseTypeNo, Code: "UNAVAILABLE", Text: "Source changed or unavailable, retry"}
+
+func fetchFailure(err error) *imap.Error {
+	reason, ok := err.(recoveryFailure)
+	if !ok {
+		return unavailable
+	}
+	response := *unavailable
+	if reason.blocked {
+		response.Code = "CANNOT"
+	}
+	response.Text = fmt.Sprintf("UID %d: %s (%s)", reason.uid, reason.Error(), reason.issue)
+	if reason.sent != "" && reason.sent != "unknown" {
+		response.Text += " sent=" + reason.sent
+	}
+	return &response
+}
 
 func (s *session) Fetch(w *imapserver.FetchWriter, set imap.NumSet, o *imap.FetchOptions) error {
-	var failed error
+	var failed *imap.Error
 	for _, r := range s.view.spans(set) {
 		for i := r.lo; i < r.hi; i++ {
 			if err := s.fetchOne(w, uint32(i+1), s.view.Items[i].metadata(), o); err != nil {
-				if err == unavailable {
-					failed = err
+				if failure, ok := err.(*imap.Error); ok && (failure.Code == "UNAVAILABLE" || failure.Code == "CANNOT") {
+					if failed == nil || failed.Code != "UNAVAILABLE" && failure.Code == "UNAVAILABLE" {
+						failed = failure
+					}
 					continue
 				}
 				return err
 			}
 		}
 	}
-	return failed
+	if failed != nil {
+		return failed
+	}
+	return nil
 }
 
 func (s *session) fetchOne(w *imapserver.FetchWriter, seq uint32, m item, o *imap.FetchOptions) error {
@@ -286,12 +308,12 @@ func (s *session) fetchOne(w *imapserver.FetchWriter, seq uint32, m item, o *ima
 		case payloadSlot <- struct{}{}:
 			defer func() { <-payloadSlot }()
 		default:
-			return reject("Reader busy")
+			return unavailable
 		}
 		var err error
 		data, err = s.data.Payload(s.view.Validity, m)
 		if err != nil {
-			return unavailable
+			return fetchFailure(err)
 		}
 		m.Size = int64(len(data))
 		if o.Envelope {

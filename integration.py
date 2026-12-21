@@ -180,7 +180,14 @@ def run(root, container, desktop=False):
                     for uid, record in zip(ids,expected):
                         if record not in (1, 3, 5, 13):
                             assert client.uid("FETCH", uid, "(UID FLAGS INTERNALDATE)")[0] == "OK"
-                            assert client.uid("FETCH", uid, "(BODY.PEEK[])")[0] == "NO"
+                            status, reason = client.uid("FETCH", uid, "(BODY.PEEK[])")
+                            assert status == "NO"
+                            if record == 10:
+                                assert b"[CANNOT]" in reason[0] and b"IdentityMismatch" in reason[0], reason
+                                assert b"sent=2019-01-01T03:00:00+03:00" in reason[0], reason
+                                assert b"10@test" not in reason[0]
+                                status, cached = client.uid("FETCH", uid, "(ENVELOPE)")
+                                assert status == "NO" and cached == reason, cached
                             continue
                         raw = client.uid("FETCH",uid,"(BODY.PEEK[])")[1][0][1]
                         if record == 1:
@@ -193,6 +200,16 @@ def run(root, container, desktop=False):
                     if desktop and attempt == 0:
                         interrupt_client(port(19993), tls, username, password, validity, ids[0])
                         assert docker("exec", container, "/imap", "reader-status") == "ready"
+                        counts = docker("exec", container, "/imap", "retry-status")
+                        assert "quarantined=" in counts and "deferred=" in counts, counts
+                        logs = subprocess.check_output(["docker", "logs", container],
+                                                       stderr=subprocess.STDOUT, text=True)
+                        detail = next(line for line in logs.splitlines()
+                                      if "issue=IdentityMismatch cached=true quarantined=true" in line)
+                        assert "failed_at=" in detail and "message_date=2019-01-01T03:00:00+03:00" in detail
+                        assert 'folder="Folder-10" message_id="10@test" attempts=1 next_retry=none' in detail
+                        assert any("issue=MissingPart" in line and "attempts=1 next_retry=20" in line
+                                   for line in logs.splitlines())
                         with imaplib.IMAP4_SSL("127.0.0.1", port(19993), ssl_context=tls, timeout=15) as retry:
                             retry.login(username, password)
                             assert retry.select("Folder-10", readonly=True)[0] == "OK"

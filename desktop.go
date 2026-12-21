@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,20 @@ const (
 	relayDrainTimeout   = 5 * time.Second
 )
 
+var aggregateStats = regexp.MustCompile(`^[a-z_]+=[0-9]+( [a-z_]+=[0-9]+)*$`)
+
+func (r *remote) retryStats() string {
+	if !r.mu.TryLock() {
+		return ""
+	}
+	defer r.mu.Unlock()
+	data, err := r.exchangeLockedTimeout(0, 3, 1024, readerReadyTimeout)
+	if err != nil || !aggregateStats.Match(data) {
+		return ""
+	}
+	return string(data)
+}
+
 func listenReaderStatus(reader *remote) error {
 	listener, err := net.Listen("tcp", readerStatusAddress)
 	if err != nil {
@@ -37,6 +52,21 @@ func listenReaderStatus(reader *remote) error {
 		}
 		fmt.Fprintln(w, status)
 	})
+	mux.HandleFunc("GET /retries", func(w http.ResponseWriter, _ *http.Request) {
+		stats := reader.retryStats()
+		if stats == "" {
+			http.Error(w, "reader busy or unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, stats)
+	})
+	go func() {
+		for range time.Tick(time.Minute) {
+			if stats := reader.retryStats(); stats != "" {
+				log.Printf("reader stage=retries %s", stats)
+			}
+		}
+	}()
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: time.Second, WriteTimeout: 4 * time.Second}
 	go func() {
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
@@ -46,15 +76,15 @@ func listenReaderStatus(reader *remote) error {
 	return nil
 }
 
-func checkReaderStatus() bool {
+func checkReaderStatus(endpoint string) bool {
 	client := &http.Client{Timeout: 3 * time.Second}
-	response, err := client.Get("http://" + readerStatusAddress + "/ready")
+	response, err := client.Get("http://" + readerStatusAddress + endpoint)
 	if err != nil {
 		fmt.Println("reader-status-unavailable")
 		return false
 	}
 	defer response.Body.Close()
-	io.Copy(os.Stdout, io.LimitReader(response.Body, 128))
+	io.Copy(os.Stdout, io.LimitReader(response.Body, 1024))
 	return response.StatusCode == http.StatusOK
 }
 

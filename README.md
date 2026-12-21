@@ -266,6 +266,9 @@ Docker Desktop reports the container healthy once the reader is ready. Run
 readiness check uses a loopback-only container endpoint and a small message
 over the existing authenticated reader channel. The reader advances due metadata refreshes after acknowledging the ping.
 The agent log at `.local/desktop-agent.log` records indexing and reconnects.
+Run `docker exec olk15.imap.server /imap retry-status` for message recovery
+counts. See [reader retries](docs/ReaderRetries.md) for schedules, quarantine,
+background recovery and the effect on archive sync progress.
 
 The agent finds the Docker Desktop CLI even when its directory is missing
 from the login agent's PATH. It does not start Docker or containers. Use
@@ -314,14 +317,16 @@ catalog capture. It reuses existing evidence and checks it on FETCH. New
 record IDs and recent sent dates take priority over older unpublished rows.
 Desktop heartbeats advance completed refreshes between syncs. A complete refresh can remove rows. A failed refresh retains the last
 committed view. Missing files and unsupported messages can appear as candidates.
-A failed FETCH returns NO. Retry the UID, then reselect and check for a new
-UID if the source changed. A successful FETCH confirms delivery only. Verify
-the archive independently.
+A failed FETCH returns NO with a reason when available. For `[UNAVAILABLE]`
+allow time for the scheduled retry. For `[CANNOT]` check the issue in the
+[recovery guide](docs/ReaderRetries.md) before retrying. Reselect after a
+source change to find replacement UIDs. A successful FETCH confirms delivery
+only. Verify the archive independently.
 
 Attachment discovery starts only on a missing direct attachment with a block
 ID. One background worker checkpoints paths, block IDs and file stamps beside
 the ledger in a .blocks database. It rechecks coverage before using unique
-matches. Retry while the job runs. Direct references remain available.
+matches. The retry worker can resume deferred reads. Direct references remain available.
 Run `dotnet build bridge` and `python3 test_fast_processing.py` on macOS for
 the generated relay fixtures. Add `--scale` for the larger inventory runs.
 See [fixture results and limitations](docs/FastProcessing.md).

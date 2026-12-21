@@ -272,7 +272,9 @@ internal sealed class TestMailbox(Ledger ledger) : IMailbox
         Console.Error.WriteLine($"Cache eligible={count} parts={parts} calendars={calendars} withheld={JsonSerializer.Serialize(reasons)}");
     }
 
-    public ReadOnlyMemory<byte> Fetch(uint validity, uint uid)
+    public ValueTask<ReadOnlyMemory<byte>> FetchAsync(uint validity, uint uid) => new(Fetch(validity, uid));
+
+    private ReadOnlyMemory<byte> Fetch(uint validity, uint uid)
     {
         if (validity != uidValidity || !files.TryGetValue(uid,out var source)) return default;
         try

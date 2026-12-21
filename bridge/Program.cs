@@ -45,6 +45,7 @@ try
     string ledgerPath = test ? TestMailbox.LedgerPath :
         Environment.GetEnvironmentVariable("OLK15_DESKTOP_LEDGER") ?? $"{home}/uids.sqlite";
     using var ledger = new Ledger(ledgerPath, $"{catalog}\n{account}", args is ["--test-data-check"]);
+    if (!test) ledger.InitRetries();
     int retired = test ? ledger.RetiredCount() : 0;
     IMailbox mailbox = test ? new TestMailbox(ledger) : new Mailbox(catalog, account, args.Length >= 3, ledger, args.Length == 4);
     await mailbox.IndexAsync();
@@ -96,6 +97,7 @@ try
         byte[] unchanged = [1];
         // Distinguish protocol 2 from the legacy one-byte ping reply.
         byte[] ready = [0x82];
+        bool detailed = false;
         var request = new byte[8];
         var frame = new byte[16*1024];
         while (true)
@@ -103,15 +105,40 @@ try
             using (var idle = new CancellationTokenSource())
             {
                 if (reconnect) idle.CancelAfter(TimeSpan.FromMinutes(3));
-                await stream.ReadExactlyAsync(request, idle.Token);
+                var read = stream.ReadExactlyAsync(request, idle.Token).AsTask();
+                if (mailbox is Mailbox live)
+                {
+                    do
+                    {
+                        if (!read.IsCompleted) await Task.WhenAny(read, Task.Delay(1000, idle.Token));
+                        if (idle.IsCancellationRequested) break;
+                        try { live.Idle(!read.IsCompleted); }
+                        catch (Exception e) when (e is IOException or InvalidDataException or FormatException or
+                            Microsoft.Data.Sqlite.SqliteException or UnauthorizedAccessException)
+                        {
+                            Console.Error.WriteLine($"stage=retry error={e.GetType().Name}");
+                        }
+                    } while (!read.IsCompleted);
+                }
+                await read;
             }
             retryMs = 500;
             uint validity = BinaryPrimitives.ReadUInt32BigEndian(request);
             uint uid = BinaryPrimitives.ReadUInt32BigEndian(request.AsSpan(4));
             ReadOnlyMemory<byte> response;
+            uint flags = 0;
             if (validity == 0 && uid == 2)
             {
                 response = ready;
+            }
+            else if (validity == 0 && uid == 4 && mailbox is Mailbox)
+            {
+                detailed = true;
+                response = ready;
+            }
+            else if (validity == 0 && uid == 3 && mailbox is Mailbox active)
+            {
+                response = System.Text.Encoding.ASCII.GetBytes(active.Status());
             }
             else if (validity == 0 && uid <= 1)
             {
@@ -121,7 +148,7 @@ try
             }
             else
             {
-                try { response = mailbox.Fetch(validity,uid); }
+                try { response = await mailbox.FetchAsync(validity,uid); }
                 catch (Exception error) when (error is IOException or InvalidDataException or FormatException or
                     Microsoft.Data.Sqlite.SqliteException or UnauthorizedAccessException)
                 {
@@ -138,9 +165,18 @@ try
                     await stream.WriteAsync(response, writeTimeout.Token);
                     continue;
                 }
+                if (mailbox is Mailbox failed)
+                {
+                    response = failed.FailureFrame;
+                    if (detailed && failed.FailureDetails.Length is > 0 and <= 4096)
+                    {
+                        flags = 0x80000000;
+                        response = failed.FailureDetails;
+                    }
+                }
             }
             using var sendTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(80));
-            BinaryPrimitives.WriteUInt32BigEndian(frame, (uint)response.Length);
+            BinaryPrimitives.WriteUInt32BigEndian(frame, flags | (uint)response.Length);
             if (response.Length <= frame.Length-4)
             {
                 response.CopyTo(frame.AsMemory(4));

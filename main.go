@@ -44,8 +44,12 @@ func main() {
 		health()
 		return
 	}
-	if len(os.Args) == 2 && os.Args[1] == "reader-status" {
-		if !checkReaderStatus() {
+	if len(os.Args) == 2 && (os.Args[1] == "reader-status" || os.Args[1] == "retry-status") {
+		endpoint := "/ready"
+		if os.Args[1] == "retry-status" {
+			endpoint = "/retries"
+		}
+		if !checkReaderStatus(endpoint) {
 			os.Exit(1)
 		}
 		return

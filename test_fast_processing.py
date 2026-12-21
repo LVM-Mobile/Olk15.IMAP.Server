@@ -33,6 +33,8 @@ def request(connection, validity=0, uid=0):
     connection.sendall(struct.pack(">II", validity, uid))
     length, = struct.unpack(">I", read_exact(connection, 4))
     data = read_exact(connection, length)
+    if validity and 1 < len(data) <= 32 and 0xc1 <= data[0] <= 0xc4:
+        return b""
     if validity and data:
         assert hashlib.sha256(data[32:]).digest() == data[:32]
         return data[32:]

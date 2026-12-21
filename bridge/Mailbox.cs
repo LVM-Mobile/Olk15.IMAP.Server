@@ -9,7 +9,7 @@ internal sealed record Entry(long RecordId, string Revision, string Digest, int 
 internal interface IMailbox
 {
     Task<byte[]> IndexAsync();
-    ReadOnlyMemory<byte> Fetch(uint validity, uint uid);
+    ValueTask<ReadOnlyMemory<byte>> FetchAsync(uint validity, uint uid);
 }
 
 internal sealed class EmptyMailboxException : Exception;
@@ -23,7 +23,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
     private sealed record View(byte[] Index, Dictionary<uint, FetchRecord?> Records);
     private readonly AttachmentDiscovery discovery = new(Path.GetDirectoryName(catalog)!, ledger.InventoryPath);
     private View? current;
-    private sealed record Batch(List<CatalogRow> Rows, List<CatalogRow>? Remaining = null);
+    private sealed record Batch(List<CatalogRow> Rows, Func<Batch>? Continue = null);
     private Task<Batch>? refresh;
     private long expires;
     private bool requested;
@@ -59,7 +59,8 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
                         matched++;
                     }
                     Console.Error.WriteLine($"Startup catalog matched={matched} restored={saved.Rows.Length}");
-                    refresh = Task.Run(() => Prepare(rows, saved, []));
+                    var failed = ledger.FailedRecords();
+                    refresh = Task.Run(() => Prepare(rows, saved, [], failed));
                 }
                 else
                 {
@@ -83,13 +84,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
                     var batch = await completed;
                     current = Publish(batch.Rows, ledger.ReadPublished());
                     expires = requested ? 0 : Environment.TickCount64 + 300_000;
-                    if (batch.Remaining is { } remaining && !requested)
-                    {
-                        // Only the second pass pins older unpublished rows. The
-                        // first generation already contains all previously active IDs.
-                        refresh = Task.Run(() => new Batch(
-                            [..batch.Rows, ..PinFiles(remaining, [], [])]));
-                    }
+                    if (batch.Continue is { } next && !requested) refresh = Task.Run(next);
                 }
                 catch (Exception error)
                 {
@@ -101,8 +96,9 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
             {
                 requested = false;
                 var saved = ledger.ReadPublished();
+                var failed = ledger.FailedRecords();
                 var invalid = changed.ToHashSet();
-                refresh = Task.Run(async () => Prepare(await ReadCatalogAsync(), saved, invalid));
+                refresh = Task.Run(async () => Prepare(await ReadCatalogAsync(), saved, invalid, failed));
             }
         }
         return current.Index;
@@ -123,7 +119,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
         return rows;
     }
 
-    private Batch Prepare(List<CatalogRow> rows, PublishedMailbox? saved, HashSet<long> invalid)
+    private Batch Prepare(List<CatalogRow> rows, PublishedMailbox? saved, HashSet<long> invalid, HashSet<long> failed)
     {
         if (saved == null || saved.Policy != policy || saved.Rows.Length == 0)
             return new(PinFiles(rows, [], invalid));
@@ -148,8 +144,21 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
             }
         }
         Console.Error.WriteLine($"stage=reconcile arrivals={arrivals} older={older.Count}");
-        if (arrivals == 0 || older.Count == 0) return new(PinFiles(rows, prior, invalid));
-        return new(PinFiles(first, prior, invalid), older);
+        // Avoid holding new mail behind thousands of remote file checks for old failures.
+        // Keep all earlier UIDs in the first view. Re-pin failed records in the next pass.
+        if (arrivals > 0 && (older.Count > 0 || failed.Count > 0))
+        {
+            var pinned = PinFiles(first, prior, invalid);
+            return new(pinned, () =>
+            {
+                var recheck = PinFiles(pinned.Where(r => failed.Contains(r.Record.RecordId)).ToList(), [], [])
+                    .ToDictionary(r => r.Record.RecordId);
+                var updated = pinned.Select(r => recheck.GetValueOrDefault(r.Record.RecordId, r));
+                return new([..updated, ..PinFiles(older, [], [])]);
+            });
+        }
+        invalid.UnionWith(failed);
+        return new(PinFiles(rows, prior, invalid));
     }
 
     private List<CatalogRow> PinFiles(List<CatalogRow> rows,
@@ -259,7 +268,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
 
     private static byte[] Encode(Generation generation)
     {
-        var ordered = generation with { Items = generation.Items.OrderBy(item => item.Uid).ToArray() };
+        var ordered = generation with { FailureDetails = true, Items = generation.Items.OrderBy(item => item.Uid).ToArray() };
         var bytes = JsonSerializer.SerializeToUtf8Bytes(ordered);
         if (bytes.Length > 32*1024*1024) throw new InvalidDataException("Index too large.");
         return bytes;
@@ -272,45 +281,202 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
         return default;
     }
 
-    public ReadOnlyMemory<byte> Fetch(uint validity, uint uid)
+    private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    private long cacheHits, retries, recovered, failures;
+    internal ReadOnlyMemory<byte> FailureFrame { get; private set; }
+    internal ReadOnlyMemory<byte> FailureDetails { get; private set; }
+
+    private static string Timestamp(long? seconds) => seconds is >= -62135596800 and <= 253402289999
+        ? DateTimeOffset.FromUnixTimeSeconds(seconds.Value).ToOffset(TimeSpan.FromHours(3))
+            .ToString("yyyy-MM-dd'T'HH:mm:sszzz", System.Globalization.CultureInfo.InvariantCulture)
+        : "unknown";
+
+    private void Report(uint uid, FetchRecord item, string issue, RetryFailure? failure = null,
+        bool cached = false, long? elapsed = null)
     {
-        var view = current;
-        if (view == null || ledger.Validity != validity || !view.Records.TryGetValue(uid, out var item)) return default;
-        if (item == null) return Stale();
+        bool blocked = failure is { NextAt: null };
+        var bytes = System.Text.Encoding.ASCII.GetBytes(" " + issue);
+        if (bytes.Length > 32) throw new InvalidDataException();
+        bytes[0] = (byte)((blocked ? 0xC1 : 0xC2) + (cached ? 2 : 0));
+        FailureFrame = bytes;
+
+        var record = item.Row.Record;
+        var id = record.InternetId?.Trim();
+        if (id is not { Length: > 0 and <= 320 } || !id.Contains('@') ||
+            id.Any(c => c < '!' || c > '~' || c is '"' or '\\')) id = "unknown";
+        long now = Now;
+        string next = blocked ? "none" : Timestamp(failure?.NextAt);
+        Console.Error.WriteLine($"stage=fetch uid={uid} issue={issue} failed_at={Timestamp(now)} " +
+            $"message_date={Timestamp(record.SentUnixSeconds)} folder={item.Entry.Folder} message_id={id} " +
+            $"attempts={failure?.Attempts ?? 0} next_retry={next} cached={(cached ? "true" : "false")}" +
+            (elapsed.HasValue ? $" elapsed_ms={elapsed}" : ""));
+        FailureDetails = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Issue = issue, Blocked = blocked, Cached = cached, FailedAt = now,
+            Sent = record.SentUnixSeconds, MessageId = id, Attempts = failure?.Attempts ?? 0, NextAt = failure?.NextAt
+        });
+    }
+    internal string Status() => ledger.RetryStats(Now) +
+        $" recovering={(worker == null ? 0 : 1)} draining={draining.Count} retries={retries} recovered={recovered} cache_hits={cacheHits} failures={failures}";
+
+    // A rebuild can change the parser even when catalog and file evidence are identical.
+    private string Key(FetchRecord item, string issue)
+    {
+        var key = $"{ledger.RetryPrefix(policy)}{item.Row.Hash}/{item.Entry.Revision}";
+        // Never start more filesystem calls after a timed-out read.
+        if (issue == "Timeout" || item.Entry.Validation is not { Relocated: true } validation) return key;
+        var evidence = validation.Files.Select(stamp => stamp.Current(root));
+        return key + "/" + Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(evidence)));
+    }
+
+    private sealed record Attempt(RecoveryResult Result, LiveFiles.FileStamp[]? Files, bool Relocated,
+        bool DiscoveryPending, long Elapsed, bool Timeout = false);
+    private sealed record Job(uint Uid, FetchRecord Item, Task<Attempt> Work);
+    private Job? worker;
+    // Filesystem calls can outlive a deadline. Keep them single-flight and discard late results.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, Task<Attempt>> draining = new();
+    private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(60);
+
+    private async Task<Attempt> TimedRead(uint uid, FetchRecord item)
+    {
+        var task = Task.Run(() => Read(item));
+        try { return await task.WaitAsync(ReadBudget); }
+        catch (TimeoutException)
+        {
+            draining[uid] = task;
+            return new(new(RecoveryIssue.Inaccessible), null, false, false, (long)ReadBudget.TotalMilliseconds, true);
+        }
+    }
+
+    // Only the RPC loop commits results. At most one idle read may overlap foreground work.
+    internal void Idle(bool start)
+    {
+        if (!draining.IsEmpty)
+        {
+            foreach (var (uidKey, task) in draining)
+                if (task.IsCompleted && draining.TryRemove(uidKey, out _)) _ = task.Exception;
+        }
+        if (worker is { } job)
+        {
+            if (!job.Work.IsCompleted) return;
+            worker = null;
+            var attempt = job.Work.GetAwaiter().GetResult();
+            if (current?.Records.GetValueOrDefault(job.Uid) == job.Item)
+                Finish(job.Uid, job.Item, attempt, true);
+            return;
+        }
+        if (!start || !draining.IsEmpty || ledger.DueRetry(Now) is not uint uid) return;
+        var item = current?.Records.GetValueOrDefault(uid);
+        if (item == null || changed.Contains(item.Row.Record.RecordId))
+        {
+            // A stale row must not monopolize the head of the queue.
+            ledger.ClearFailure(uid);
+            Stale();
+            return;
+        }
+        retries++;
+        worker = new(uid, item, TimedRead(uid, item));
+    }
+
+    public async ValueTask<ReadOnlyMemory<byte>> FetchAsync(uint validity, uint uid)
+    {
+        FailureFrame = FailureDetails = default;
+        if (current == null || ledger.Validity != validity || !current.Records.TryGetValue(uid, out var item)) return default;
+        if (item == null || changed.Contains(item.Row.Record.RecordId)) return Stale();
+        if (worker?.Uid == uid || draining.ContainsKey(uid))
+        {
+            Report(uid, item, "Recovering");
+            return default;
+        }
+        var failure = ledger.Failure(uid);
+        if (failure != null)
+        {
+            bool inventoryUpdated = discovery.Completed && (failure.Issue == "Discovery" ||
+                !discovery.IsCurrent && (item.Entry.Validation!.Relocated || failure.Issue is "MissingFile" or "AmbiguousBlock"));
+            if (!inventoryUpdated && failure.Fingerprint == Key(item, failure.Issue) && (failure.NextAt == null || failure.NextAt > Now))
+            {
+                cacheHits++;
+                Report(uid, item, failure.Issue, failure, cached: true);
+                return default;
+            }
+            retries++;
+        }
+        if (draining.Count >= 2)
+        {
+            Report(uid, item, "Busy");
+            return default;
+        }
+        var data = Finish(uid, item, await TimedRead(uid, item), failure != null);
+        if (data.IsEmpty && FailureFrame.IsEmpty) Report(uid, item, "Changed");
+        return data;
+    }
+
+    private Attempt Read(FetchRecord item)
+    {
         var timer = Stopwatch.StartNew();
+        var record = item.Row.Record;
+        var validation = item.Entry.Validation!;
+        bool relocated = false, waiting = false;
+        AttachmentIndex Lookup()
+        {
+            waiting = true;
+            var index = discovery.Get();
+            waiting = false;
+            relocated = true;
+            return index;
+        }
+        try
+        {
+            if (item.Entry.Digest.Length == 0 && !LiveFiles.Candidates(root, record).SequenceEqual(validation.Files))
+                return new(new(RecoveryIssue.Changed), null, false, false, timer.ElapsedMilliseconds);
+            LiveFiles.FileStamp[]? files;
+            RecoveryResult result;
+            if (validation.Cached)
+            {
+                result = LiveFiles.RecoverCache(root, record, null, out var stamp, Lookup);
+                files = stamp?.RelativeTo(root);
+            }
+            else result = LiveFiles.Recover(root, record, rebuild, out files, onMissingAttachment: Lookup);
+            return new(result, files, relocated, waiting, timer.ElapsedMilliseconds);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or InvalidDataException or TimeoutException)
+        {
+            if (e is TimeoutException) return new(new(RecoveryIssue.Inaccessible), null, false, false, timer.ElapsedMilliseconds, true);
+            var issue = e is FormatException or InvalidDataException ? RecoveryIssue.InvalidData : RecoveryIssue.Inaccessible;
+            return new(new(issue), null, false, waiting, timer.ElapsedMilliseconds);
+        }
+    }
+
+    private ReadOnlyMemory<byte> Finish(uint uid, FetchRecord item, Attempt attempt, bool retry)
+    {
+        var view = current!;
         var entry = item.Entry;
         var validation = entry.Validation!;
         var record = item.Row.Record;
         bool pending = entry.Digest.Length == 0;
-        if (changed.Contains(record.RecordId)) return Stale();
-        if (pending && !LiveFiles.Candidates(root, record).SequenceEqual(validation.Files))
+        var (result, files, relocated, waiting, elapsed, timeout) = attempt;
+        ReadOnlyMemory<byte> Failed(string issue)
+        {
+            failures++;
+            var failure = ledger.Fail(uid, Key(item, issue), issue, Now);
+            Report(uid, item, issue, failure, elapsed: elapsed);
+            return default;
+        }
+
+        if (result.Issue == RecoveryIssue.Changed)
         {
             changed.Add(record.RecordId);
             return Stale();
         }
-
-        LiveFiles.FileStamp[]? files;
-        RecoveryResult result;
-        bool relocated = false;
-        AttachmentIndex Lookup()
+        if (timeout) return Failed("Timeout");
+        if (waiting) return Failed("Discovery");
+        if (result.Issue != RecoveryIssue.None)
         {
-            var index = discovery.Get();
-            relocated = true;
-            return index;
+            // Relocated blocks can appear or change without a direct-path stamp changing.
+            return Failed(relocated && result.Issue == RecoveryIssue.Ambiguous ? "AmbiguousBlock" : result.Issue.ToString());
         }
-        if (validation.Cached)
-        {
-            result = LiveFiles.RecoverCache(root, record, null, out var stamp, Lookup);
-            files = stamp?.RelativeTo(root);
-        }
-        else result = LiveFiles.Recover(root, record, rebuild, out files, onMissingAttachment: Lookup);
-
-        if (result.Issue != RecoveryIssue.None || files == null || result.Mime.Length is <= 0 or > 64 << 20)
-        {
-            Console.Error.WriteLine($"stage=fetch elapsed_ms={timer.ElapsedMilliseconds} issue={result.Issue}");
-            if (result.Issue == RecoveryIssue.Changed) return Stale();
-            return default;
-        }
+        if (files == null || result.Mime.IsEmpty) return Failed("InvalidData");
+        if (result.Mime.Length > 64 << 20) return Failed("LimitExceeded");
         var digest = Convert.ToHexString(SHA256.HashData(result.Mime.Span));
         if (relocated && !discovery.IsCurrent || digest != result.OutputSha256 || !LiveFiles.FileStamp.Matches(root, files) ||
             pending && !LiveFiles.Candidates(root, record).SequenceEqual(validation.Files)) return Stale();
@@ -328,14 +494,19 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
                 using var message = MimeMessage.Load(input);
                 date = message.Date;
             }
-            if (date == DateTimeOffset.MinValue) return default;
+            if (date == DateTimeOffset.MinValue) return Failed("InvalidData");
             var resolved = new Entry(record.RecordId, result.Revision ?? "cache-v1/" + entry.Folder,
                 digest, result.Mime.Length, new DateTimeOffset(date.Date, TimeSpan.Zero).ToUnixTimeSeconds(),
                 entry.Folder, new(item.Row.Hash, files, validation.Cached, relocated));
             ledger.Bind(uid, entry, resolved);
             view.Records[uid] = new(item.Row, resolved);
         }
-        Console.Error.WriteLine($"stage=fetch elapsed_ms={timer.ElapsedMilliseconds} bytes={result.Mime.Length}");
+        if (retry)
+        {
+            ledger.ClearFailure(uid);
+            recovered++;
+        }
+        Console.Error.WriteLine($"stage=fetch elapsed_ms={elapsed} bytes={result.Mime.Length}");
         return result.Mime;
     }
 }

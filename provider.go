@@ -38,13 +38,14 @@ type item struct {
 	Folder   string
 }
 type index struct {
-	Version     int
-	Validity    uint32
-	Next        imap.UID
-	Items       []item
-	Conditional bool
-	folders     map[string]*index
-	names       []string
+	Version        int
+	Validity       uint32
+	Next           imap.UID
+	Items          []item
+	Conditional    bool
+	FailureDetails bool
+	folders        map[string]*index
+	names          []string
 }
 type provider interface {
 	Index() (*index, error)
@@ -130,6 +131,7 @@ const (
 
 type remote struct {
 	mu        sync.Mutex
+	detailed  bool
 	conn      net.Conn
 	cached    *index
 	committed *index
@@ -166,6 +168,7 @@ func (r *remote) attach(conn net.Conn) {
 	}
 	r.cached = nil
 	r.conn = conn
+	r.detailed = false
 	r.setStatus(readerChecking)
 }
 
@@ -260,6 +263,12 @@ func (r *remote) exchangeLockedTimeout(validity uint32, uid imap.UID, limit uint
 		r.disconnectLocked(c, "read-header", started, err)
 		return nil, stale
 	}
+	// The high bit is reserved for negotiated metadata, never a MIME literal.
+	detailed := size&0x80000000 != 0
+	if detailed && r.detailed && validity != 0 {
+		size &= 0x7fffffff
+		limit = 4096
+	}
 	if size > limit {
 		r.disconnectLocked(c, "read-limit", started, stale)
 		return nil, stale
@@ -271,6 +280,13 @@ func (r *remote) exchangeLockedTimeout(validity uint32, uid imap.UID, limit uint
 	if _, err := io.ReadFull(c, data); err != nil {
 		r.disconnectLocked(c, "read-payload", started, err)
 		return nil, stale
+	}
+	if detailed {
+		var detail failureDetails
+		if json.Unmarshal(data, &detail) != nil || recoveryReasons[detail.Issue] == "" {
+			return nil, stale
+		}
+		return nil, detail
 	}
 	return data, nil
 }
@@ -324,6 +340,13 @@ func (r *remote) indexLocked() (result *index, err error) {
 		}
 		last = m.UID
 	}
+	if idx.FailureDetails && !r.detailed {
+		ack, err := r.exchangeLocked(0, 4, 1)
+		if err != nil || len(ack) != 1 || ack[0] != 0x82 {
+			return nil, stale
+		}
+		r.detailed = true
+	}
 	idx.partition()
 	if idx.Conditional {
 		r.cached = &idx
@@ -334,6 +357,71 @@ func (r *remote) indexLocked() (result *index, err error) {
 	return &idx, nil
 }
 
+// Short failure frames cannot overlap a digest followed by nonempty MIME.
+// Only these locally defined descriptions may reach logs or the IMAP client.
+var recoveryReasons = map[string]string{
+	"UnsupportedStructure":   "Unsupported message format or MIME structure",
+	"ProtectedContent":       "Protected content cannot be reconstructed safely",
+	"MissingPart":            "A required message part or attachment is missing",
+	"MissingFile":            "A required source file is missing",
+	"InvalidData":            "Invalid message data",
+	"LimitExceeded":          "Message exceeds a recovery limit",
+	"IdentityMismatch":       "Message or attachment identity mismatch",
+	"Ambiguous":              "Multiple possible message sources",
+	"AmbiguousBlock":         "Multiple possible attachment blocks",
+	"Inaccessible":           "Cannot read a source file",
+	"NoSource":               "Message source is missing",
+	"UnsafePath":             "Unsafe source path",
+	"UnknownExpectation":     "Insufficient evidence to verify message completeness",
+	"ReconstructionRequired": "Message reconstruction is disabled",
+	"Changed":                "Source changed during recovery",
+	"Discovery":              "Attachment lookup in progress",
+	"Timeout":                "Reader timed out",
+	"Recovering":             "Message recovery in progress",
+	"Busy":                   "Reader busy",
+	"Unavailable":            "Reader unavailable",
+}
+
+type failureDetails struct {
+	Issue           string
+	Blocked, Cached bool
+	FailedAt        int64
+	Sent, NextAt    *int64
+	MessageId       string
+	Attempts        int
+}
+
+func (e failureDetails) Error() string { return recoveryReasons[e.Issue] }
+
+var moscow = time.FixedZone("MSK", 3*3600)
+
+func failureTime(seconds *int64) string {
+	if seconds == nil || *seconds < -62135596800 || *seconds > 253402289999 {
+		return "unknown"
+	}
+	return time.Unix(*seconds, 0).In(moscow).Format(time.RFC3339)
+}
+
+func (e failureDetails) report(m item) error {
+	sent := failureTime(e.Sent)
+	next := failureTime(e.NextAt)
+	if e.Blocked {
+		next = "none"
+	}
+	log.Printf("reader stage=fetch uid=%d issue=%s cached=%t quarantined=%t failed_at=%s message_date=%s folder=%q message_id=%q attempts=%d next_retry=%s",
+		m.UID, e.Issue, e.Cached, e.Blocked, failureTime(&e.FailedAt), sent, m.Folder, e.MessageId, e.Attempts, next)
+	return recoveryFailure{m.UID, e.Issue, e.Blocked, sent}
+}
+
+type recoveryFailure struct {
+	uid     imap.UID
+	issue   string
+	blocked bool
+	sent    string
+}
+
+func (e recoveryFailure) Error() string { return recoveryReasons[e.issue] }
+
 func (r *remote) Payload(validity uint32, m item) ([]byte, error) {
 	r.mu.Lock()
 	limit := uint32(m.Size)
@@ -342,7 +430,18 @@ func (r *remote) Payload(validity uint32, m item) ([]byte, error) {
 	}
 	frame, err := r.exchangeLocked(validity, m.UID, limit+sha256.Size)
 	r.mu.Unlock()
+	if detail, ok := err.(failureDetails); ok {
+		return nil, detail.report(m)
+	}
 	if err != nil || len(frame) <= sha256.Size {
+		if len(frame) > 1 && frame[0] >= 0xc1 && frame[0] <= 0xc4 {
+			issue := string(frame[1:])
+			if _, ok := recoveryReasons[issue]; ok {
+				blocked := frame[0]&1 == 1
+				log.Printf("reader stage=fetch uid=%d issue=%s cached=%t quarantined=%t", m.UID, issue, frame[0] >= 0xc3, blocked)
+				return nil, recoveryFailure{uid: m.UID, issue: issue, blocked: blocked}
+			}
+		}
 		return nil, stale
 	}
 	data := frame[sha256.Size:]

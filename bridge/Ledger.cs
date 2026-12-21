@@ -20,9 +20,10 @@ internal sealed record Generation(uint Validity, uint Next, Descriptor[] Items)
 {
     public int Version => 2;
     public bool Conditional => true;
+    public bool FailureDetails { get; init; }
 }
 
-internal sealed class Ledger : IDisposable
+internal sealed partial class Ledger : IDisposable
 {
     private readonly SqliteConnection db;
     internal string InventoryPath => db.DataSource + ".blocks";
@@ -195,6 +196,7 @@ internal sealed class Ledger : IDisposable
         uint next = checked((uint)(long)cmd.ExecuteScalar()!);
         var generation = new Generation(Validity, next, entries.ToArray());
         validate?.Invoke(generation);
+        if (policy != null) ReconcileRetries(tx, policy);
         tx.Commit();
         return generation;
     }

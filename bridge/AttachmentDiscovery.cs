@@ -4,7 +4,7 @@ using System.Diagnostics;
 using System.Text.Json;
 
 // Checkpoints are hints only. A complete new traversal establishes uniqueness.
-// Only the RPC loop changes the task reference. The worker owns its own connection.
+// Serialize task selection across foreground and idle retries. The worker owns its own connection.
 internal sealed class AttachmentDiscovery(string root, string database)
 {
     private Task<AttachmentIndex>? worker;
@@ -29,6 +29,7 @@ internal sealed class AttachmentDiscovery(string root, string database)
     }
 
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.Synchronized)]
     internal AttachmentIndex Get()
     {
         if (worker is { IsCompletedSuccessfully: true } && Volatile.Read(ref dirty) != 0)
@@ -48,6 +49,9 @@ internal sealed class AttachmentDiscovery(string root, string database)
         throw new IOException("Attachment discovery pending.");
     }
 
+    // A completed inventory lets a waiting FETCH proceed ahead of its timer.
+    // If dirty, Get will begin a fresh traversal instead of using stale paths.
+    internal bool Completed => Volatile.Read(ref worker) is { IsCompletedSuccessfully: true };
     internal bool IsCurrent => Volatile.Read(ref dirty) == 0;
 
     private AttachmentIndex Build()
