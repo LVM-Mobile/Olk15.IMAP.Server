@@ -1,3 +1,8 @@
+Simple IMAP Server to access email archive right from stored file.
+Supported formats:
+- Outlook 2016 for Macos (SQLite with OLK15 messages)
+
+
 # Olk15.IMAP
 
 A local, read-only IMAP bridge for **classic Outlook for Mac**. A native .NET reader
