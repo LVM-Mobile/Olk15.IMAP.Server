@@ -263,11 +263,17 @@ the agent retries automatically.
 
 Docker Desktop reports the container healthy once the reader is ready. Run
 `docker exec olk15.imap.server /imap reader-status` to check directly. The
-readiness check uses a loopback-only container endpoint and a small message
-over the existing authenticated reader channel. The reader advances due metadata refreshes after acknowledging the ping.
+loopback-only health endpoint reads a timestamped sample from the authenticated
+reader connection. An index response alone cannot establish readiness.
+On startup, a failed catalog check prevents the reader from connecting.
+The Desktop agent retries with backoff. A failed refresh keeps the last
+validated view available and reports `degraded` until a refresh succeeds.
+Both degraded and expired samples fail Docker health checks.
+The reader advances due metadata refreshes after acknowledging the ping.
 The agent log at `.local/desktop-agent.log` records indexing and reconnects.
 Run `docker exec olk15.imap.server /imap retry-status` for message recovery
-counts. See [reader retries](docs/ReaderRetries.md) for schedules, quarantine,
+counts. Add `--json` for aggregate diagnostics and validation age.
+See [reader retries](docs/ReaderRetries.md) for schedules, quarantine,
 background recovery and the effect on archive sync progress.
 
 The agent finds the Docker Desktop CLI even when its directory is missing

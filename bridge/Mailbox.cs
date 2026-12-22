@@ -19,8 +19,8 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
     private readonly string root = Path.GetDirectoryName(catalog)!;
     private readonly string policy = $"verification-v1/native={rebuild}/cache={verifiedCache}";
     private sealed record CatalogRow(ProfileRecord Record, string Hash, LiveFiles.FileStamp[] Files);
-    private sealed record FetchRecord(CatalogRow Row, Entry Entry);
-    private sealed record View(byte[] Index, Dictionary<uint, FetchRecord?> Records);
+    private sealed record FetchRecord(CatalogRow Row, Entry Entry, bool Deferred = false);
+    private sealed record View(byte[] Index, Dictionary<uint, FetchRecord> Records);
     private readonly AttachmentDiscovery discovery = new(Path.GetDirectoryName(catalog)!, ledger.InventoryPath);
     private View? current;
     private sealed record Batch(List<CatalogRow> Rows, Func<Batch>? Continue = null);
@@ -29,76 +29,82 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
     private bool requested;
     private readonly HashSet<long> changed = [];
 
+    private long validatedAt, generation;
+    internal bool Degraded { get; private set; }
+
+    private void Validated()
+    {
+        validatedAt = Environment.TickCount64;
+        generation++;
+        Degraded = false;
+    }
+
+    internal string Diagnostics() => FormattableString.Invariant(
+        $"generation={generation} validation_age_seconds={(Environment.TickCount64 - validatedAt) / 1000} degraded={(Degraded ? 1 : 0)} ") + Status();
+
     // Catalog capture may overlap requests. Only the RPC loop touches SQLite or publishes a view.
     public async Task<byte[]> IndexAsync()
     {
         if (current == null)
         {
             var saved = ledger.ReadPublished();
-            if (saved?.Policy == policy)
+            // A persisted index is evidence, never a live view until the catalog matches.
+            var rows = await ReadCatalogAsync();
+            if (saved?.Policy == policy && saved.Rows.Length > 0)
             {
-                current = new(Encode(saved.Generation), saved.Rows.ToDictionary(x => x.Descriptor.Uid, _ => (FetchRecord?)null));
-                Console.Error.WriteLine($"Startup index restored={saved.Rows.Length} reconstructed=0");
-            }
-            try
-            {
-                var rows = await ReadCatalogAsync();
-                if (current != null && saved != null)
+                var byId = rows.ToDictionary(row => row.Record.RecordId);
+                var records = new Dictionary<uint, FetchRecord>();
+                foreach (var old in saved.Rows)
                 {
-                    // A remote profile may take minutes just to stat the direct paths.
-                    // Serve the committed view once its catalog identities are known.
-                    // Fetch still checks pending evidence or the exact verified digest.
-                    var byId = rows.ToDictionary(row => row.Record.RecordId);
-                    int matched = 0;
-                    foreach (var old in saved.Rows)
-                    {
-                        if (!byId.TryGetValue(old.RecordId, out var row) || !Eligible(row.Record) ||
-                            old.Validation.Cached != (row.Record.NativeSources == 0) ||
-                            !MatchesCatalog(old, row)) continue;
-                        current.Records[old.Descriptor.Uid] = new(row, old.AsEntry());
-                        matched++;
-                    }
-                    Console.Error.WriteLine($"Startup catalog matched={matched} restored={saved.Rows.Length}");
+                    if (!byId.TryGetValue(old.RecordId, out var row) || !Eligible(row.Record) ||
+                        old.Validation.Cached != (row.Record.NativeSources == 0) || !MatchesCatalog(old, row))
+                        continue;
+                    records.Add(old.Descriptor.Uid, new(row, old.AsEntry()));
+                }
+                Console.Error.WriteLine($"Startup catalog matched={records.Count} restored={saved.Rows.Length}");
+                if (records.Count == saved.Rows.Length)
+                {
+                    current = new(Encode(saved.Generation), records);
                     var failed = ledger.FailedRecords();
                     refresh = Task.Run(() => Prepare(rows, saved, [], failed));
                 }
-                else
-                {
-                    current = Publish(PinFiles(rows, [], []), saved);
-                    expires = Environment.TickCount64 + 300_000;
-                }
             }
-            catch (Exception error) when (current != null)
+            if (current == null)
             {
-                Console.Error.WriteLine($"stage=restore error={error.GetType().Name}");
-                expires = Environment.TickCount64 + 10_000;
+                var batch = Prepare(rows, saved, [], ledger.FailedRecords());
+                current = Publish(batch.Rows, saved);
+                expires = Environment.TickCount64 + 300_000;
+                if (batch.Continue is { } next) refresh = Task.Run(next);
             }
+            Validated();
         }
         else
         {
-            if (refresh is { IsCompleted: true } completed)
+            try
             {
-                refresh = null;
-                try
+                if (refresh is { IsCompleted: true } completed)
                 {
+                    refresh = null;
                     var batch = await completed;
-                    current = Publish(batch.Rows, ledger.ReadPublished());
+                    current = Publish(batch.Rows, ledger.ReadPublished() ?? throw new InvalidDataException("Missing snapshot."));
+                    Validated();
                     expires = requested ? 0 : Environment.TickCount64 + 300_000;
                     if (batch.Continue is { } next && !requested) refresh = Task.Run(next);
                 }
-                catch (Exception error)
+                if (refresh == null && Environment.TickCount64 >= expires)
                 {
-                    Console.Error.WriteLine($"stage=refresh error={error.GetType().Name}");
-                    expires = Environment.TickCount64 + 10_000;
+                    var saved = ledger.ReadPublished() ?? throw new InvalidDataException("Missing snapshot.");
+                    var failed = ledger.FailedRecords();
+                    var invalid = changed.ToHashSet();
+                    requested = false;
+                    refresh = Task.Run(async () => Prepare(await ReadCatalogAsync(), saved, invalid, failed));
                 }
             }
-            if (refresh == null && Environment.TickCount64 >= expires)
+            catch (Exception error)
             {
-                requested = false;
-                var saved = ledger.ReadPublished();
-                var failed = ledger.FailedRecords();
-                var invalid = changed.ToHashSet();
-                refresh = Task.Run(async () => Prepare(await ReadCatalogAsync(), saved, invalid, failed));
+                Degraded = true;
+                Console.Error.WriteLine($"stage=refresh error={error.GetType().Name}");
+                expires = Environment.TickCount64 + 10_000;
             }
         }
         return current.Index;
@@ -114,7 +120,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
         var source = verifiedCache ? ProfileCatalog.ReadInventory(snapshot.DatabasePath, account, default)
             : ProfileCatalog.Read(snapshot.DatabasePath, account);
         var rows = source.Select(record => new CatalogRow(record, Fingerprint(record), [])).ToList();
-        if (rows.Count != (selected?.Messages ?? 0)) throw new InvalidDataException("Incomplete catalog scan.");
+        if (selected == null || rows.Count != selected.Messages || rows.Select(r => r.Record.RecordId).Distinct().Count() != rows.Count) throw new InvalidDataException("Incomplete catalog scan.");
         Console.Error.WriteLine($"Catalog query completed in {timer.ElapsedMilliseconds}ms, rows={rows.Count} references={rows.Sum(r => r.Record.Files.Count)}");
         return rows;
     }
@@ -216,7 +222,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
     private View Publish(List<CatalogRow> rows, PublishedMailbox? saved)
     {
         var prior = saved?.Rows.ToDictionary(item => item.RecordId) ?? [];
-        List<(Entry Entry, FetchRecord? Fetch)> next = [];
+        List<FetchRecord> next = [];
         int reused = 0, deferred = 0;
         foreach (var row in rows)
         {
@@ -227,7 +233,9 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
             {
                 if (old != null && saved?.Policy == policy)
                 {
-                    next.Add((old.AsEntry(), null));
+                    // Keep the UID visible across temporary source loss. Never
+                    // allow a deferred mapping to enter the content reader.
+                    next.Add(new(row, old.AsEntry(), Deferred: true));
                     deferred++;
                 }
                 continue;
@@ -253,22 +261,36 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
                 var revision = "pending/" + Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(validation)));
                 entry = new(record.RecordId, revision, "", 0, record.SentUnixSeconds ?? 0, folder, validation);
             }
-            next.Add((entry, new(row, entry)));
+            next.Add(new(row, entry));
         }
-        if (next.Count == 0 && saved == null) throw new EmptyMailboxException();
-        byte[] index = [];
-        var generation = ledger.Publish(next.Select(item => item.Entry), policy, value => index = Encode(value));
-        var records = new Dictionary<uint, FetchRecord?>();
-        for (int i = 0; i < next.Count; i++)
-            records.Add(generation.Items[i].Uid, next[i].Fetch);
+        if (next.Count == deferred) throw new EmptyMailboxException();
+        // Validate and build the view inside the rollback boundary, publish only after commit.
+        View? candidate = null;
+        ledger.Publish(next.Select(item => item.Entry), policy, value =>
+        {
+            var records = new Dictionary<uint, FetchRecord>();
+            for (int i = 0; i < next.Count; i++)
+                records.Add(value.Items[i].Uid, next[i]);
+            candidate = new(Encode(value), records);
+        });
         changed.Clear();
         Console.Error.WriteLine($"Metadata rows={rows.Count} eligible={next.Count} reused={reused} deferred={deferred} reconstructed=0");
-        return new(index, records);
+        return candidate!;
     }
 
     private static byte[] Encode(Generation generation)
     {
-        var ordered = generation with { FailureDetails = true, Items = generation.Items.OrderBy(item => item.Uid).ToArray() };
+        var ordered = generation with { FailureDetails = true, HealthV1 = true, Items = generation.Items.OrderBy(item => item.Uid).ToArray() };
+        if (ordered.Validity == 0 || ordered.Next == 0 || ordered.Items.Length == 0)
+            throw new InvalidDataException("Invalid mailbox generation.");
+        uint last = 0;
+        foreach (var item in ordered.Items)
+        {
+            if (item.Uid <= last || item.Uid >= ordered.Next || string.IsNullOrEmpty(item.Folder) ||
+                (item.State == "verified" && (item.Digest.Length != 64 || !item.Digest.All(Uri.IsHexDigit))))
+                throw new InvalidDataException("Invalid mailbox descriptor.");
+            last = item.Uid;
+        }
         var bytes = JsonSerializer.SerializeToUtf8Bytes(ordered);
         if (bytes.Length > 32*1024*1024) throw new InvalidDataException("Index too large.");
         return bytes;
@@ -331,7 +353,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
 
     private sealed record Attempt(RecoveryResult Result, LiveFiles.FileStamp[]? Files, bool Relocated,
         bool DiscoveryPending, long Elapsed, bool Timeout = false);
-    private sealed record Job(uint Uid, FetchRecord Item, Task<Attempt> Work);
+    private sealed record Job(long Generation, uint Uid, FetchRecord Item, Task<Attempt> Work);
     private Job? worker;
     // Filesystem calls can outlive a deadline. Keep them single-flight and discard late results.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, Task<Attempt>> draining = new();
@@ -348,8 +370,8 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
         }
     }
 
-    // Only the RPC loop commits results. At most one idle read may overlap foreground work.
-    internal void Idle(bool start)
+    // Only the RPC loop commits results. At most one retry may overlap foreground work.
+    internal void Schedule(uint? foregroundUid)
     {
         if (!draining.IsEmpty)
         {
@@ -358,31 +380,40 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
         }
         if (worker is { } job)
         {
-            if (!job.Work.IsCompleted) return;
+            if (!job.Work.IsCompleted || (job.Uid == foregroundUid && job.Generation == generation)) return;
             worker = null;
             var attempt = job.Work.GetAwaiter().GetResult();
-            if (current?.Records.GetValueOrDefault(job.Uid) == job.Item)
+            if (generation == job.Generation && current?.Records.GetValueOrDefault(job.Uid) == job.Item)
                 Finish(job.Uid, job.Item, attempt, true);
-            return;
         }
-        if (!start || !draining.IsEmpty || ledger.DueRetry(Now) is not uint uid) return;
+        // At every RPC boundary, even under sustained load. The foreground
+        // request owns its own UID and will apply the same persisted deadline.
+        if (!draining.IsEmpty || ledger.DueRetry(Now) is not uint uid || uid == foregroundUid) return;
         var item = current?.Records.GetValueOrDefault(uid);
-        if (item == null || changed.Contains(item.Row.Record.RecordId))
+        if (item == null || item.Deferred || changed.Contains(item.Row.Record.RecordId))
         {
             // A stale row must not monopolize the head of the queue.
-            ledger.ClearFailure(uid);
+            ledger.PostponeRetry(uid, Now + 30);
             Stale();
             return;
         }
         retries++;
-        worker = new(uid, item, TimedRead(uid, item));
+        worker = new(generation, uid, item, TimedRead(uid, item));
     }
 
     public async ValueTask<ReadOnlyMemory<byte>> FetchAsync(uint validity, uint uid)
     {
         FailureFrame = FailureDetails = default;
         if (current == null || ledger.Validity != validity || !current.Records.TryGetValue(uid, out var item)) return default;
-        if (item == null || changed.Contains(item.Row.Record.RecordId)) return Stale();
+        if (item.Deferred || changed.Contains(item.Row.Record.RecordId)) return Stale();
+        // Join an existing retry instead of racing it or returning a spurious failure.
+        if (worker is { } job && job.Uid == uid && job.Generation == generation && job.Item == item)
+        {
+            worker = null;
+            var joined = Finish(uid, item, await job.Work, true);
+            if (joined.IsEmpty && FailureFrame.IsEmpty) Report(uid, item, "Changed");
+            return joined;
+        }
         if (worker?.Uid == uid || draining.ContainsKey(uid))
         {
             Report(uid, item, "Recovering");

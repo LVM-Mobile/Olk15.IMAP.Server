@@ -21,6 +21,8 @@ internal sealed record Generation(uint Validity, uint Next, Descriptor[] Items)
     public int Version => 2;
     public bool Conditional => true;
     public bool FailureDetails { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool HealthV1 { get; init; }
 }
 
 internal sealed partial class Ledger : IDisposable
@@ -101,23 +103,26 @@ internal sealed partial class Ledger : IDisposable
             while (rows.Read())
             {
                 var json = rows.GetString(8);
-                if (json.Length > 2 * 1024 * 1024) return null;
+                if (json.Length > 2 * 1024 * 1024) throw new InvalidDataException("Inconsistent mailbox snapshot.");
                 var evidence = JsonSerializer.Deserialize<Validation>(json);
-                if (evidence == null || evidence.Files is not { Length: <= 4098 }) return null;
+                if (evidence == null || evidence.Files is not { Length: <= 4098 } ||
+                    evidence.Files.Any(file => file == null || string.IsNullOrEmpty(file.Path)) ||
+                    evidence.CatalogHash is not { Length: 64 } || !evidence.CatalogHash.All(Uri.IsHexDigit))
+                    throw new InvalidDataException("Inconsistent mailbox evidence.");
                 var descriptor = new Descriptor(checked((uint)rows.GetInt64(0)), rows.GetInt64(4), rows.GetInt64(5),
                     rows.GetString(3), rows.GetInt32(6), rows.GetString(7));
-                if (string.IsNullOrEmpty(descriptor.Folder)) return null;
+                if (string.IsNullOrEmpty(descriptor.Folder)) throw new InvalidDataException("Inconsistent mailbox snapshot.");
                 if (descriptor.State == "unresolved")
                 {
-                    if (descriptor.Size != 0 || !rows.GetString(2).StartsWith("pending/")) return null;
+                    if (descriptor.Size != 0 || !rows.GetString(2).StartsWith("pending/")) throw new InvalidDataException("Inconsistent mailbox snapshot.");
                 }
                 else if (descriptor.Size <= 0 || descriptor.Size > 64 << 20 || descriptor.Digest.Length != 64 ||
-                    evidence.Files.Length == 0) return null;
+                    evidence.Files.Length == 0) throw new InvalidDataException("Inconsistent mailbox snapshot.");
                 entries.Add(new(rows.GetInt64(1), rows.GetString(2), descriptor, evidence));
             }
         }
-        catch (JsonException) { return null; }
-        if (entries.Count != expected) return null;
+        catch (JsonException error) { throw new InvalidDataException("Malformed ledger evidence.", error); }
+        if (entries.Count != expected) throw new InvalidDataException("Inconsistent mailbox snapshot.");
         var items = entries.Select(x => x.Descriptor).ToArray();
         return new(policy, new(Validity, next, items), entries.ToArray());
     }

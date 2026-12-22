@@ -17,7 +17,7 @@ docker --context desktop-linux logs --since 15m --follow olk15.imap.server
 tail -f .local/desktop-agent.log
 ```
 
-The first command checks reader connectivity. The second asks the bridge
+The first command checks the latest reader health sample. The second asks the bridge
 for aggregate counters using the existing authenticated channel. A busy
 channel can return a temporary error. Docker also logs a sample each minute
 when the channel is free. Look for `stage=retries`. The Mac log records
@@ -35,15 +35,55 @@ omits subjects, senders, recipients, bodies and source paths.
 | quarantined | Automatic timed retries suspended for this revision |
 | due | Subset of pending with an expired retry deadline |
 | oldest_seconds | Age of the oldest outstanding failure |
-| recovering | One idle job is in progress when this is 1 |
+| recovering | One background job is in progress when this is 1 |
 | draining | Timed-out reads still finishing in the operating system |
 | failures, retries, recovered, cache_hits | Failed attempts, retries started, successful retries and repeated reads avoided since bridge startup |
 
 The first four message states sum to active. A UID stays in its ledger state
-while an idle job runs. A verified UID is a reader result. Only the archive
+while a background job runs. A verified UID is a reader result. Only the archive
 can confirm storage. A healthy reader may have many deferred or quarantined
 messages. Rising cache hits with stable failure counts indicate that clients
 are requesting known failures again.
+
+### Health and diagnostics
+
+The Desktop proxy polls the bridge every five seconds when the connection
+is free. The local Docker health check reads the latest sample without
+waiting behind a FETCH. Samples expire after 20 seconds. A new connection
+starts in `checking-reader`. Only a response reporting bridge health can
+establish readiness. A failed refresh retains the last validated generation,
+reports `degraded` and fails the health check. An individual message failure
+does not invalidate the entire generation.
+
+The bridge checks saved evidence, UID mappings and catalog identity before
+connecting. A failed startup exits for the Desktop agent to retry. For a
+manual bridge launch, fix the catalog or restore the matching ledger before
+restarting. Do not delete the ledger to clear a readiness error.
+
+The three commands below request the same version 1 summary.
+
+```sh
+docker exec olk15.imap.server /imap reader-status --json
+docker exec olk15.imap.server /imap retry-status --json
+docker exec olk15.imap.server /imap recovery-status --json
+```
+
+The response contains `version`, `state` and `counters` within 1,024 bytes.
+Counters include the plain retry fields, a process-local generation number,
+`validation_age_seconds` and a numeric `degraded` flag. The generation number
+resets on reader restart and is independent of UIDVALIDITY. A busy or old
+bridge can return null counters. The command exits nonzero when counters
+are unavailable or the reader is unhealthy. The existing plain commands
+remain available.
+
+The protocol keeps the original ready reply 0x82 and uses 0x83 for degraded
+health. Request (0,5) returns aggregate counters. A new index advertises
+`HealthV1`. Only after request (0,6) and its acknowledgement may the bridge
+send 0x40000082 or 0x40000083 progress words before the final FETCH length.
+The bridge sends them every two seconds while awaiting a long read.
+The proxy keeps the original 90-second deadline. Negotiation resets on each
+connection. Older peers receive no progress words and long reads can
+therefore outlast the health sample.
 
 ## Finding a specific failure
 
@@ -111,10 +151,14 @@ The first content request validates a candidate. Duplicate requests such as
 BODY followed by ENVELOPE consult the same ledger. A cached failure returns
 immediately. A request never waits for a retry deadline. The client controls
 its own request order. The bridge publishes recent arrivals before older
-backfill and bulk file checks for previous failures. It starts at most one
-background retry after a second without a request, taking changed revisions
-first and then the earliest due deadline. Foreground reads for other UIDs
-can proceed while that read runs. Busy periods may postpone idle work.
+backfill and bulk file checks for previous failures. The bridge checks
+for due work at each request boundary and every second while idle. One background worker takes changed revisions first, then the
+earliest due deadline. An active foreground operation can delay dispatch
+until its next boundary. A foreground read of the same UID joins an active
+retry for the same generation. Reads of other UIDs can proceed concurrently.
+Only the RPC owner applies results, after checking the generation and mapping.
+A deferred mapping retains its UID and postpones due work by 30 seconds.
+Queued work survives process restarts in the ledger.
 
 | Issue | Default delays in seconds | Mac bridge environment variable |
 | --- | --- | --- |
@@ -134,7 +178,7 @@ record a per-message failure.
 
 A reconstruction has a 60-second budget. A filesystem call can continue
 after timeout. Its late result is discarded, the same UID cannot start a
-second read, and idle retries pause until timed-out calls finish. With two
+second read, and background retries pause until timed-out calls finish. With two
 or more outstanding timed-out calls, new reconstructions fail temporarily
 to bound resource use. If draining persists, check profile storage access
 and the Mac reader log. A proxy transport timeout and a reconstruction
@@ -186,3 +230,20 @@ Run the Desktop integration and verified-cache tests with a matching isolated
 image and Release bridge. For rollback stop the upgraded reader and proxy,
 restore the matched previous binaries and keep the UID ledger. Older builds
 ignore the additive retry table. Never delete the ledger to clear a retry.
+
+## Synthetic regression checks
+
+Run these from the server checkout on macOS with the Go and .NET tools
+installed. The Python fixtures generate temporary profiles and private TLS
+sockets. The optional ten-minute test drives an in-memory Go connection
+with ten simulated 60-second FETCH operations.
+
+```sh
+dotnet build bridge
+go test -race ./...
+go vet ./...
+python3 test_reader_health.py
+python3 test_retries.py
+python3 test_fast_processing.py
+OLK15_HEALTH_SOAK=1 go test -timeout 13m -count=1 -run '^TestFetchHealth$' -v
+```

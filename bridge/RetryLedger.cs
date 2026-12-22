@@ -83,6 +83,16 @@ internal sealed partial class Ledger
         return new(fingerprint, issue, attempts, nextAt);
     }
 
+    // A deferred mapping must yield the queue without losing its retry history.
+    internal void PostponeRetry(uint uid, long next)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "UPDATE retries SET next_at=$next WHERE uid=$uid AND next_at IS NOT NULL";
+        cmd.Parameters.AddWithValue("$uid", (long)uid);
+        cmd.Parameters.AddWithValue("$next", next);
+        cmd.ExecuteNonQuery();
+    }
+
     internal void ClearFailure(uint uid)
     {
         using var cmd = db.CreateCommand();

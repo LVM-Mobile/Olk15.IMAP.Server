@@ -44,6 +44,12 @@ func main() {
 		health()
 		return
 	}
+	if len(os.Args) == 3 && os.Args[2] == "--json" && (os.Args[1] == "reader-status" || os.Args[1] == "retry-status" || os.Args[1] == "recovery-status") {
+		if !checkReaderStatus("/status/v1") {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && (os.Args[1] == "reader-status" || os.Args[1] == "retry-status") {
 		endpoint := "/ready"
 		if os.Args[1] == "retry-status" {

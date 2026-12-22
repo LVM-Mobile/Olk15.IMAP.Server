@@ -72,6 +72,27 @@ try
         }
     }
 
+    static void Schedule(Mailbox live, uint? foreground)
+    {
+        try { live.Schedule(foreground); }
+        catch (Exception e) when (e is IOException or InvalidDataException or FormatException or
+            Microsoft.Data.Sqlite.SqliteException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"stage=retry error={e.GetType().Name}");
+        }
+    }
+
+    async ValueTask<ReadOnlyMemory<byte>> FetchSafelyAsync(uint validity, uint uid)
+    {
+        try { return await mailbox.FetchAsync(validity, uid); }
+        catch (Exception error) when (error is IOException or InvalidDataException or FormatException or
+            Microsoft.Data.Sqlite.SqliteException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"stage=fetch error={error.GetType().Name}");
+            return default;
+        }
+    }
+
     async Task ServeRelayAsync()
     {
         using var client = new TcpClient { NoDelay=true };
@@ -97,7 +118,8 @@ try
         byte[] unchanged = [1];
         // Distinguish protocol 2 from the legacy one-byte ping reply.
         byte[] ready = [0x82];
-        bool detailed = false;
+        bool detailed = false, progress = false;
+        byte[] degraded = [0x83];
         var request = new byte[8];
         var frame = new byte[16*1024];
         while (true)
@@ -112,12 +134,7 @@ try
                     {
                         if (!read.IsCompleted) await Task.WhenAny(read, Task.Delay(1000, idle.Token));
                         if (idle.IsCancellationRequested) break;
-                        try { live.Idle(!read.IsCompleted); }
-                        catch (Exception e) when (e is IOException or InvalidDataException or FormatException or
-                            Microsoft.Data.Sqlite.SqliteException or UnauthorizedAccessException)
-                        {
-                            Console.Error.WriteLine($"stage=retry error={e.GetType().Name}");
-                        }
+                        if (!read.IsCompleted) Schedule(live, null);
                     } while (!read.IsCompleted);
                 }
                 await read;
@@ -125,10 +142,24 @@ try
             retryMs = 500;
             uint validity = BinaryPrimitives.ReadUInt32BigEndian(request);
             uint uid = BinaryPrimitives.ReadUInt32BigEndian(request.AsSpan(4));
+            // Index and heartbeat requests can publish a replacement generation.
+            // Dispatch their retries after publication so they use the new mappings.
+            bool publishes = validity == 0 && uid <= 2;
+            if (!publishes && mailbox is Mailbox owner)
+                Schedule(owner, validity == ledger.Validity ? uid : null);
             ReadOnlyMemory<byte> response;
             uint flags = 0;
             if (validity == 0 && uid == 2)
             {
+                response = mailbox is Mailbox { Degraded: true } ? degraded : ready;
+            }
+            else if (validity == 0 && uid == 5 && mailbox is Mailbox diagnostics)
+            {
+                response = System.Text.Encoding.ASCII.GetBytes(diagnostics.Diagnostics());
+            }
+            else if (validity == 0 && uid == 6 && mailbox is Mailbox)
+            {
+                progress = true;
                 response = ready;
             }
             else if (validity == 0 && uid == 4 && mailbox is Mailbox)
@@ -148,13 +179,28 @@ try
             }
             else
             {
-                try { response = await mailbox.FetchAsync(validity,uid); }
-                catch (Exception error) when (error is IOException or InvalidDataException or FormatException or
-                    Microsoft.Data.Sqlite.SqliteException or UnauthorizedAccessException)
+                var fetch = FetchSafelyAsync(validity, uid);
+                if (progress && !fetch.IsCompleted)
                 {
-                    Console.Error.WriteLine($"stage=fetch error={error.GetType().Name}");
-                    response = default;
+                    var work = fetch.AsTask();
+                    // A broken progress write must end the session. Wait for the
+                    // sole ledger owner before accepting requests on another relay.
+                    try
+                    {
+                        using var ticks = new PeriodicTimer(TimeSpan.FromSeconds(2));
+                        while (!work.IsCompleted)
+                        {
+                            var tick = ticks.WaitForNextTickAsync().AsTask();
+                            if (await Task.WhenAny(work, tick) == work) break;
+                            BinaryPrimitives.WriteUInt32BigEndian(frame,
+                                mailbox is Mailbox { Degraded: true } ? 0x40000083u : 0x40000082u);
+                            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                            await stream.WriteAsync(frame.AsMemory(0, 4), deadline.Token);
+                        }
+                    }
+                    finally { response = await work; }
                 }
+                else response = await fetch;
                 if (!response.IsEmpty)
                 {
                     // Protocol 2 binds exact wire length and SHA-256 even for a pinned unresolved view.
@@ -190,8 +236,11 @@ try
             }
             // Advance due catalog work even between syncs. Acknowledge the
             // heartbeat first and keep publication on the single RPC owner.
-            if (validity == 0 && uid == 2 && mailbox is Mailbox)
-                await mailbox.IndexAsync();
+            if (publishes && mailbox is Mailbox publisher)
+            {
+                if (uid == 2) await mailbox.IndexAsync();
+                Schedule(publisher, null);
+            }
         }
     }
 }

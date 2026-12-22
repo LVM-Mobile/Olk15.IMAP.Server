@@ -44,6 +44,7 @@ type index struct {
 	Items          []item
 	Conditional    bool
 	FailureDetails bool
+	HealthV1       bool
 	folders        map[string]*index
 	names          []string
 }
@@ -107,6 +108,7 @@ const (
 	readerWaiting readerStatus = iota
 	readerChecking
 	readerReady
+	readerDegraded
 	readerUnavailable
 )
 
@@ -116,6 +118,8 @@ func (status readerStatus) String() string {
 		return "checking-reader"
 	case readerReady:
 		return "ready"
+	case readerDegraded:
+		return "degraded"
 	case readerUnavailable:
 		return "reader-unavailable"
 	default:
@@ -135,29 +139,58 @@ type remote struct {
 	conn      net.Conn
 	cached    *index
 	committed *index
-	status    atomic.Int32
+	status    atomic.Pointer[healthSample]
+	progress  bool
+}
+
+const healthInterval = 10 * time.Second
+
+type healthSample struct {
+	state readerStatus
+	at    time.Time
 }
 
 func (r *remote) setStatus(status readerStatus) {
-	previous := readerStatus(r.status.Swap(int32(status)))
-	if previous != status {
+	previous := r.status.Swap(&healthSample{status, time.Now()})
+	if previous == nil || previous.state != status {
 		log.Printf("reader stage=readiness status=%s", status)
 	}
+}
+
+// Docker probes read a timestamped sample and never wait behind a payload.
+func (r *remote) healthStatus(now time.Time) readerStatus {
+	sample := r.status.Load()
+	if sample == nil {
+		return readerWaiting
+	}
+	if now.Sub(sample.at) > 2*healthInterval {
+		return readerUnavailable
+	}
+	return sample.state
+}
+
+func (r *remote) probeLocked() {
+	reply, err := r.exchangeLockedTimeout(0, 2, 1, readerReadyTimeout)
+	status := readerUnavailable
+	if err == nil && len(reply) == 1 {
+		switch reply[0] {
+		case 0x82:
+			status = readerReady
+		case 0x83:
+			status = readerDegraded
+		}
+	}
+	r.setStatus(status)
 }
 
 func (r *remote) readiness() readerStatus {
 	if r.mu.TryLock() {
 		defer r.mu.Unlock()
 		if r.conn != nil {
-			reply, err := r.exchangeLockedTimeout(0, 2, 1, readerReadyTimeout)
-			status := readerUnavailable
-			if err == nil && len(reply) == 1 && reply[0] == 0x82 {
-				status = readerReady
-			}
-			r.setStatus(status)
+			r.probeLocked()
 		}
 	}
-	return readerStatus(r.status.Load())
+	return r.healthStatus(time.Now())
 }
 
 func (r *remote) attach(conn net.Conn) {
@@ -169,6 +202,7 @@ func (r *remote) attach(conn net.Conn) {
 	r.cached = nil
 	r.conn = conn
 	r.detailed = false
+	r.progress = false
 	r.setStatus(readerChecking)
 }
 
@@ -259,9 +293,21 @@ func (r *remote) exchangeLockedTimeout(validity uint32, uid imap.UID, limit uint
 		return nil, stale
 	}
 	var size uint32
-	if err := binary.Read(c, binary.BigEndian, &size); err != nil {
-		r.disconnectLocked(c, "read-header", started, err)
-		return nil, stale
+	// Progress words are negotiated per connection and valid only inside
+	// FETCH. They never extend the absolute RPC deadline.
+	for {
+		if err := binary.Read(c, binary.BigEndian, &size); err != nil {
+			r.disconnectLocked(c, "read-header", started, err)
+			return nil, stale
+		}
+		if !r.progress || validity == 0 || (size != 0x40000082 && size != 0x40000083) {
+			break
+		}
+		if size == 0x40000082 {
+			r.setStatus(readerReady)
+		} else {
+			r.setStatus(readerDegraded)
+		}
 	}
 	// The high bit is reserved for negotiated metadata, never a MIME literal.
 	detailed := size&0x80000000 != 0
@@ -304,8 +350,6 @@ func (r *remote) indexLocked() (result *index, err error) {
 	defer func() {
 		if err != nil {
 			r.setStatus(readerUnavailable)
-		} else {
-			r.setStatus(readerReady)
 		}
 	}()
 	// The committed snapshot survives reconnects; the active cache does not.
@@ -346,6 +390,13 @@ func (r *remote) indexLocked() (result *index, err error) {
 			return nil, stale
 		}
 		r.detailed = true
+	}
+	if idx.HealthV1 && !r.progress {
+		ack, err := r.exchangeLocked(0, 6, 1)
+		if err != nil || len(ack) != 1 || ack[0] != 0x82 {
+			return nil, stale
+		}
+		r.progress = true
 	}
 	idx.partition()
 	if idx.Conditional {
@@ -424,6 +475,12 @@ func (e recoveryFailure) Error() string { return recoveryReasons[e.issue] }
 
 func (r *remote) Payload(validity uint32, m item) ([]byte, error) {
 	r.mu.Lock()
+	// Back-to-back short FETCH calls must not starve the periodic probe.
+	if r.progress && r.conn != nil {
+		if sample := r.status.Load(); sample == nil || time.Since(sample.at) >= healthInterval {
+			r.probeLocked()
+		}
+	}
 	limit := uint32(m.Size)
 	if m.State == "unresolved" {
 		limit = 64 << 20

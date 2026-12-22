@@ -46,12 +46,25 @@ func listenReaderStatus(reader *remote) error {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
-		status := reader.readiness()
+		status := reader.healthStatus(time.Now())
 		if status != readerReady {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		fmt.Fprintln(w, status)
 	})
+	mux.HandleFunc("GET /status/v1", func(w http.ResponseWriter, _ *http.Request) {
+		data, ok := reader.diagnostics()
+		w.Header().Set("Content-Type", "application/json")
+		if !ok {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		fmt.Fprintln(w, string(data))
+	})
+	go func() {
+		for range time.Tick(healthInterval / 2) {
+			reader.readiness()
+		}
+	}()
 	mux.HandleFunc("GET /retries", func(w http.ResponseWriter, _ *http.Request) {
 		stats := reader.retryStats()
 		if stats == "" {
@@ -80,7 +93,11 @@ func checkReaderStatus(endpoint string) bool {
 	client := &http.Client{Timeout: 3 * time.Second}
 	response, err := client.Get("http://" + readerStatusAddress + endpoint)
 	if err != nil {
-		fmt.Println("reader-status-unavailable")
+		if endpoint == "/status/v1" {
+			fmt.Println(unavailableJSON)
+		} else {
+			fmt.Println("reader-status-unavailable")
+		}
 		return false
 	}
 	defer response.Body.Close()
