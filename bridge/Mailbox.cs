@@ -6,16 +6,11 @@ using System.Text.Json;
 
 internal sealed record Entry(long RecordId, string Revision, string Digest, int Size, long Sent, string Folder,
     Validation? Validation = null);
-internal interface IMailbox
-{
-    Task<byte[]> IndexAsync();
-    ValueTask<ReadOnlyMemory<byte>> FetchAsync(uint validity, uint uid);
-}
-
 internal sealed class EmptyMailboxException : Exception;
 
-internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger ledger, bool verifiedCache) : IMailbox
+internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger ledger, bool verifiedCache) : ILiveMailbox
 {
+    public uint Validity => ledger.Validity;
     private readonly string root = Path.GetDirectoryName(catalog)!;
     private readonly string policy = $"verification-v1/native={rebuild}/cache={verifiedCache}";
     private sealed record CatalogRow(ProfileRecord Record, string Hash, LiveFiles.FileStamp[] Files);
@@ -30,7 +25,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
     private readonly HashSet<long> changed = [];
 
     private long validatedAt, generation;
-    internal bool Degraded { get; private set; }
+    public bool Degraded { get; private set; }
 
     private void Validated()
     {
@@ -39,7 +34,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
         Degraded = false;
     }
 
-    internal string Diagnostics() => FormattableString.Invariant(
+    public string Diagnostics() => FormattableString.Invariant(
         $"generation={generation} validation_age_seconds={(Environment.TickCount64 - validatedAt) / 1000} degraded={(Degraded ? 1 : 0)} ") + Status();
 
     // Catalog capture may overlap requests. Only the RPC loop touches SQLite or publishes a view.
@@ -305,8 +300,8 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
 
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     private long cacheHits, retries, recovered, failures;
-    internal ReadOnlyMemory<byte> FailureFrame { get; private set; }
-    internal ReadOnlyMemory<byte> FailureDetails { get; private set; }
+    public ReadOnlyMemory<byte> FailureFrame { get; private set; }
+    public ReadOnlyMemory<byte> FailureDetails { get; private set; }
 
     private static string Timestamp(long? seconds) => seconds is >= -62135596800 and <= 253402289999
         ? DateTimeOffset.FromUnixTimeSeconds(seconds.Value).ToOffset(TimeSpan.FromHours(3))
@@ -338,7 +333,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
             Sent = record.SentUnixSeconds, MessageId = id, Attempts = failure?.Attempts ?? 0, NextAt = failure?.NextAt
         });
     }
-    internal string Status() => ledger.RetryStats(Now) +
+    public string Status() => ledger.RetryStats(Now) +
         $" recovering={(worker == null ? 0 : 1)} draining={draining.Count} retries={retries} recovered={recovered} cache_hits={cacheHits} failures={failures}";
 
     // A rebuild can change the parser even when catalog and file evidence are identical.
@@ -371,7 +366,7 @@ internal sealed class Mailbox(string catalog, long account, bool rebuild, Ledger
     }
 
     // Only the RPC loop commits results. At most one retry may overlap foreground work.
-    internal void Schedule(uint? foregroundUid)
+    public void Schedule(uint? foregroundUid)
     {
         if (!draining.IsEmpty)
         {

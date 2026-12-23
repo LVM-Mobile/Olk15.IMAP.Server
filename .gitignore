@@ -12,3 +12,6 @@ obj/
 __pycache__/
 /Olk15.IMAP
 plan_*.md
+
+*.pst
+*.ost

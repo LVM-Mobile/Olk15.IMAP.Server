@@ -11,20 +11,6 @@ internal sealed record PublishedEntry(long RecordId, string Revision, Descriptor
 }
 internal sealed record PublishedMailbox(string Policy, Generation Generation, PublishedEntry[] Rows);
 
-
-internal sealed record Descriptor(uint Uid, long Arrived, long Sent, string Digest, int Size, string Folder)
-{
-    public string State => Digest.Length == 0 ? "unresolved" : "verified";
-}
-internal sealed record Generation(uint Validity, uint Next, Descriptor[] Items)
-{
-    public int Version => 2;
-    public bool Conditional => true;
-    public bool FailureDetails { get; init; }
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-    public bool HealthV1 { get; init; }
-}
-
 internal sealed partial class Ledger : IDisposable
 {
     private readonly SqliteConnection db;

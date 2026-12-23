@@ -1,0 +1,25 @@
+name: pst-${PST_INSTANCE:?Set PST_INSTANCE}
+services:
+  imap:
+    build: .
+    command: ["bridge"]
+    ports:
+      - "127.0.0.1:${PST_IMAP_PORT:-39993}:19993"
+      - "127.0.0.1:${PST_RELAY_PORT:-39994}:19994"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 64
+    volumes:
+      - type: bind
+        source: "${PST_STATE_ROOT:-./.local}/pst-${PST_INSTANCE}/server"
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "/imap", "health"]
+      interval: 10s
+      timeout: 4s
+      retries: 3

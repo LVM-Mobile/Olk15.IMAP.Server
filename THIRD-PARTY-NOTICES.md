@@ -11,3 +11,7 @@ Go module versions and checksums are in go.mod and go.sum. The Docker executable
 uses go-imap, go-message and go-sasl. See the upstream notices in licenses/.
 The native dependencies are declared in bridge/Bridge.csproj. MailKit is used
 only by the optional interoperability check.
+
+The separate PST executable uses [Meziantou.Framework.Email 1.0.4](https://www.nuget.org/packages/Meziantou.Framework.Email/1.0.4)
+([MIT license](https://github.com/meziantou/Meziantou.Framework/blob/d3486b2ca6ebab1345aa8dfe602e216673d3cc46/LICENSE))
+and MimeKit. These dependencies are restored by NuGet.

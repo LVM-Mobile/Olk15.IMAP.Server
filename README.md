@@ -1,6 +1,9 @@
 Simple IMAP Server to access email archive right from stored file.
 Supported formats:
 - Outlook 2016 for Macos (SQLite with OLK15 messages)
+- [Offline Unicode PST pilot](docs/Pst.md) through a separate .NET reader, up to 512 MiB.
+
+The instructions below cover the OLK15 reader.
 
 
 # Olk15.IMAP

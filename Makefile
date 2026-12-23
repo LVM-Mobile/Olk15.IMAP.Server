@@ -52,3 +52,10 @@ audit-test-data:
 .PHONY: desktop-image
 desktop-image: build
 	docker build --load -f Dockerfile.desktop -t olk15-imap-server:production .
+
+.PHONY: test-pst integration-pst
+test-pst:
+	dotnet run --project tests/Pst -c Release
+
+integration-pst: build test-pst
+	python3 tests/Pst/integration.py

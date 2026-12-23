@@ -2,7 +2,9 @@
 import hashlib
 import ipaddress
 import os
+import re
 import sys
+import ssl
 from pathlib import Path
 import secrets
 import subprocess
@@ -11,14 +13,24 @@ from email.policy import SMTP
 
 os.umask(0o077)
 root = Path(__file__).resolve().parent / ".local"
-root.mkdir(exist_ok=True)
-root.chmod(0o700)
-live = sys.argv[1:] == ["--live"]
+pst = len(sys.argv) == 3 and sys.argv[1] == "--pst"
+if pst and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", sys.argv[2]):
+    sys.exit("Invalid PST instance name")
+if pst and os.environ.get("PST_STATE_ROOT"):
+    root = Path(os.environ["PST_STATE_ROOT"])
+    if not root.is_absolute():
+        sys.exit("PST_STATE_ROOT must be an absolute directory")
+    # A custom parent may be shared. Only the instance directory is private.
+    root.mkdir(exist_ok=True, parents=True)
+else:
+    root.mkdir(exist_ok=True)
+    root.chmod(0o700)
+live = pst or sys.argv[1:] == ["--live"]
 test_data = sys.argv[1:] == ["--test-data"]
 if sys.argv[1:] and not (live or test_data):
-    sys.exit("Usage: init.py [--live|--test-data]")
+    sys.exit("Usage: init.py [--live|--test-data|--pst INSTANCE]")
 if live:
-    root = root / "live"
+    root = root / ("pst-" + sys.argv[2] if pst else "live")
     root.mkdir(exist_ok=True)
     root.chmod(0o700)
 server = root / "server"
@@ -28,15 +40,31 @@ if not password.exists():
     with password.open("x") as out:
         out.write(secrets.token_urlsafe(32) + "\n")
 (server / "digest").write_bytes(hashlib.sha256(password.read_bytes().strip()).digest())
-lan = os.environ.get("OLK15_LAN_IP" if live else "OLK15_DEMO_LAN_IP")
+lan = None if pst else os.environ.get("OLK15_LAN_IP" if live else "OLK15_DEMO_LAN_IP")
 extra = ""
 if lan:
     ip = ipaddress.IPv4Address(lan)
     if not ip.is_private or ip.is_loopback or ip.is_unspecified:
         sys.exit("Expected a private LAN address")
     extra = f",IP:{ip}"
+
+
+def needs_renewal(certificate, key):
+    if not certificate.is_file() or not key.is_file():
+        return True
+    try:
+        # Validate both the key and its association with the certificate.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key, password=lambda: "")
+    except (OSError, ValueError):
+        return True
+    check = subprocess.run(["openssl", "x509", "-in", str(certificate), "-noout",
+                            "-checkend", str(7 * 86400)], capture_output=True)
+    return check.returncode != 0
+
+
 cert = server / "cert.pem"
-if not cert.exists() or (lan and not (root / "lan-ip").exists()) or (
+if needs_renewal(cert, server / "key.pem") or (lan and not (root / "lan-ip").exists()) or (
         lan and (root / "lan-ip").read_text().strip() != lan):
     config = root / "tls.cnf"
     config.write_text(f"""[req]
@@ -63,7 +91,7 @@ server.chmod(0o755)
 for name in ["digest", "cert.pem", "key.pem"]:
     (server / name).chmod(0o644)
 if live or test_data:
-    if not (root / "reader.pem").exists():
+    if needs_renewal(root / "reader.pem", root / "reader.key"):
         config = root / "client.cnf"
         config.write_text("""[req]
 distinguished_name = dn
@@ -81,7 +109,8 @@ extendedKeyUsage = clientAuth
     (server / "reader.pem").write_bytes((root / "reader.pem").read_bytes())
     (server / "reader.pem").chmod(0o644)
     if live:
-        print("IMAPS account archive initialized. Password file: .local/live/password")
+        location = root if pst else Path(".local/live")
+        print(f"IMAPS account archive initialized. Password file: {location / 'password'}")
         sys.exit(0)
 
 source = root / "source"
