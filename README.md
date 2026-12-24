@@ -150,6 +150,57 @@ file under `.local/` to retain the aggregate JSON report.
   names are hypotheses from reverse engineering. Numeric buckets describe
   observed encodings and never override the catalog or prove completeness.
 
+#### Unsupported MIME diagnostics
+
+Inventory version 5 reports one fixed reason per final `UnsupportedStructure`
+outcome. Each map sums to the corresponding existing outcome count.
+
+| Reason map | Outcome map | Example reason |
+| --- | --- | --- |
+| `SourceUnsupported` | `NativeOutcomes` | `Native/MultipartSubtype` |
+| `NoSourceUnsupported` | `NoSourceOutcomes` | `Cache/MissingFilename` |
+| `CalendarFallbackUnsupported` | `MissingFileCalendarOutcomes` | `Cache/MissingHtml` |
+
+`RecoveryAttempts` counts records entering source recovery, cache verification
+without a source, or calendar fallback. Repeat verification reads do not add
+attempts. Calendar fallback overlaps source attempts. A successful first
+read followed by a failed verification remains `Changed`. An unsupported
+check after a size mismatch stays in `NativeSizeShadow`.
+
+`DetachedBodyShapes` counts source roots that reach strict inspection with
+detached parts, including valid controls. These counts overlap outcomes.
+Use them to distinguish multipart bodies blocked before reconstruction.
+An unmapped rejection remains visible as `Unclassified`. The command prints
+the aggregate JSON with `StructureReasonsComplete` set to false and exits 2.
+Resolve the missing mapping before ranking fixes. The [recovery plan](docs/UnsupportedStructureRecoveryPlan.md)
+describes the criteria for evaluating new formats.
+
+#### Resource size diagnostics
+
+Inventory report version 4 adds four aggregate maps. The inventory reads no
+independent reference archive and never publishes messages.
+
+- `NativePartFailures` and `CachePartFailures` count the first failed part
+  check per source or cache attempt. These are subsets of the existing
+  outcomes. Cache attempts include the missing-file calendar fallback.
+- `NativeResourceSizes` counts resources reached on the single-source
+  native path, once per part before wire reconstruction. Keys give the
+  media family, encoding group, declaration comparison and absolute byte
+  difference range. `Application/Base64/DeclaredLarger/65-256` means the
+  declared size exceeds decoded length by 65 to 256 bytes. The conservative
+  `Invalid` bucket includes ambiguous, duplicate or unrecognized size syntax
+  and disposition headers over 16 KiB. It does not declare the payload corrupt.
+- `NativeSizeShadow` counts messages whose first native failure was a size
+  mismatch. Inventory continues validation through part, CID and count
+  checks. `Blocked/...` identifies the next failure. `OutsideScope` includes
+  understated sizes and non-Base64 mismatches. `NeedsIndependentEvidence`
+  means the observed mismatches involve larger declarations on validated
+  Base64 parts. It does not certify completeness, nested framing or output
+  fidelity. All three groups remain unavailable as `MissingPart`.
+
+See the [recovery plan](docs/MissingPartRecoveryPlan.md) for evidence and
+rollout requirements.
+
 #### Missing attachment diagnostics
 
 Report version 3 extends `NoSourceMissingFiles`. This section covers only

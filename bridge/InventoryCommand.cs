@@ -27,7 +27,8 @@ internal static class InventoryCommand
             if (live) Console.Error.WriteLine("Indexing attachment headers and scanning messages...");
             var report = RecoveryInventory.Scan(root, snapshot?.DatabasePath ?? source, account, stop.Token, live);
             Console.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
-            return 0;
+            // Preserve aggregate evidence while preventing use as a complete diagnostic report.
+            return report.StructureReasonsComplete ? 0 : 2;
         }
         catch (Exception) when (stop.IsCancellationRequested) { return 130; }
         catch (Exception error)

@@ -8,18 +8,36 @@ namespace Olk15.Profile;
 public static partial class ProfileRecovery
 {
     private static RecoveryResult RecoverNative(Olk15Item source, MimeMessage message,
-        ProfileRecord record, RecoveryResult result, bool reconstruct)
+        ProfileRecord record, RecoveryResult result, bool reconstruct, ResourceAudit? audit)
     {
         if (message.Date == DateTimeOffset.MinValue || message.Headers.Count(h => h.Id == HeaderId.MessageId) != 1)
             throw new Rejected(RecoveryIssue.IdentityMismatch);
-        var original = InspectNative(message.Body!).ToArray();
-        ValidateResources(message.Body!);
-        int resources = original.Count(p => p.Resource);
-        if (!original.Any(p => !p.Resource)) throw new Rejected(RecoveryIssue.UnsupportedStructure);
-        if ((record.HasAttachments == true && resources == 0) || result.ExpectedParts > resources)
-            throw new Rejected(RecoveryIssue.MissingPart);
-        if (result.ExpectedParts is int count && count != resources)
-            throw new Rejected(RecoveryIssue.Ambiguous);
+        NativeLeaf[] original;
+        int resources;
+        try
+        {
+            original = InspectNative(message.Body!, audit: audit).ToArray();
+            ValidateResources(message.Body!);
+            resources = original.Count(p => p.Resource);
+            if (!original.Any(p => !p.Resource)) throw Unsupported("Native/NoBody");
+            if ((record.HasAttachments == true && resources == 0) || result.ExpectedParts > resources)
+                throw new Rejected(RecoveryIssue.MissingPart, "AttachmentCount");
+            if (result.ExpectedParts is int count && count != resources)
+                throw new Rejected(RecoveryIssue.Ambiguous);
+        }
+        catch (Exception ex) when (audit?.FirstMismatch != null && Classify(ex) is { } issue)
+        {
+            // Structure subreasons belong only to final UnsupportedStructure outcomes.
+            audit.Finish(issue == RecoveryIssue.UnsupportedStructure ? nameof(RecoveryIssue.UnsupportedStructure)
+                : (ex as Rejected)?.Detail ?? issue.ToString());
+            throw new Rejected(RecoveryIssue.MissingPart, audit.FirstMismatch);
+        }
+        // Never allow an inventory-only observation to reach wire construction.
+        if (audit?.FirstMismatch is { } mismatch)
+        {
+            audit.Finish(message.Body is Multipart ? null : "NotMultipart");
+            throw new Rejected(RecoveryIssue.MissingPart, mismatch);
+        }
 
         ReadOnlyMemory<byte> wire = source.MimePayload;
         if (wire.Span.IndexOf("\r\r"u8) >= 0 && !wire.Span.Contains((byte)'\n'))
@@ -42,14 +60,17 @@ public static partial class ProfileRecovery
         return result;
     }
 
-    private static IEnumerable<(bool Resource, string Type, string? Name, string? Id, string Hash)>
-        InspectNative(MimeEntity entity, bool root = false)
+    private readonly record struct NativeLeaf(bool Resource, string Type, string? Name, string? Id, string Hash);
+
+    private static IEnumerable<NativeLeaf> InspectNative(MimeEntity entity, bool root = false,
+        ResourceAudit? audit = null)
     {
         if (IsProtected(entity)) throw new Rejected(RecoveryIssue.ProtectedContent);
         if (entity is Multipart multi)
         {
-            if (multi.Count == 0 || multi.ContentType.MediaSubtype.ToLowerInvariant() is not ("mixed" or "alternative" or "related"))
-                throw new Rejected(RecoveryIssue.UnsupportedStructure);
+            if (multi.Count == 0) throw Unsupported("Native/EmptyMultipart");
+            if (multi.ContentType.MediaSubtype.ToLowerInvariant() is not ("mixed" or "alternative" or "related"))
+                throw Unsupported("Native/MultipartSubtype");
             bool related = multi.ContentType.IsMimeType("multipart", "related");
             string? start = multi.ContentType.Parameters["start"]?.Trim('<', '>');
             if (related && start != null && multi.Count(child => child.ContentId == start) != 1)
@@ -57,19 +78,23 @@ public static partial class ProfileRecovery
             foreach (var child in multi)
             {
                 bool isRoot = related && (start == null ? child == multi[0] : child.ContentId == start);
-                foreach (var leaf in InspectNative(child, isRoot)) yield return leaf;
+                foreach (var leaf in InspectNative(child, isRoot, audit)) yield return leaf;
             }
             yield break;
         }
-        if (entity is not MimePart { Content: not null } part)
-            throw new Rejected(RecoveryIssue.UnsupportedStructure);
-        if (part.ContentTransferEncoding == ContentEncoding.Base64) ValidateEncoding(part);
+        if (entity is not MimePart part) throw Unsupported("Native/" + EntityKind(entity));
+        if (part.Content == null) throw Unsupported("Native/MissingContent");
+        int? validated = part.ContentTransferEncoding == ContentEncoding.Base64 ? ValidateEncoding(part) : null;
         bool resource = part is not TextPart || part.IsAttachment || part.FileName != null || (!root && part.ContentId != null);
         string digest;
         if (resource)
         {
             using var input = part.Content.Open();
-            digest = HashResource(input, part.ContentDisposition?.Size);
+            long? declared = part.ContentDisposition?.Size;
+            digest = HashResource(input, out long length);
+            string? mismatch = declared is long size && size != length ? SizeFailure(size, length) : null;
+            if (audit == null && mismatch != null) throw new Rejected(RecoveryIssue.MissingPart, mismatch);
+            audit?.Observe(part, declared, length, mismatch, validated);
         }
         else
         {
@@ -77,14 +102,14 @@ public static partial class ProfileRecovery
             if (text.Length == 0) throw new Rejected(RecoveryIssue.InvalidData);
             digest = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
         }
-        yield return (resource, part.ContentType.MimeType, part.FileName, part.ContentId, digest);
+        yield return new NativeLeaf(resource, part.ContentType.MimeType, part.FileName, part.ContentId, digest);
     }
 
-    private static string HashResource(Stream input, long? expected)
+    private static string HashResource(Stream input, out long length)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Span<byte> buffer = stackalloc byte[8192];
-        long length = 0;
+        length = 0;
         int n;
         while ((n = input.Read(buffer)) != 0)
         {
@@ -92,8 +117,6 @@ public static partial class ProfileRecovery
             hash.AppendData(buffer[..n]);
         }
         if (length == 0) throw new Rejected(RecoveryIssue.InvalidData);
-        if (expected.HasValue && expected != length)
-            throw new Rejected(RecoveryIssue.MissingPart);
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 }

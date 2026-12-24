@@ -17,8 +17,22 @@ public sealed record FileEvidence(Olk15Kind Kind, RecoveryIssue Issue, string? S
 
 public sealed class RecoveryResult
 {
-    internal RecoveryResult(RecoveryIssue issue) => Issue = issue;
-    public RecoveryIssue Issue { get; internal set; }
+    internal RecoveryResult(RecoveryIssue issue, string? detail = null) => SetIssue(issue, detail);
+
+    internal void SetIssue(RecoveryIssue issue, string? detail)
+    {
+        Issue = issue;
+        StructureReason = issue == RecoveryIssue.UnsupportedStructure ? detail : null;
+        FailureDetail = issue == RecoveryIssue.UnsupportedStructure ? null : detail;
+    }
+
+    /// <summary>Optional fixed diagnostic label for the first failed part check.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? FailureDetail { get; private set; }
+    /// <summary>Fixed first-rejection label for unsupported message structures only.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? StructureReason { get; private set; }
+    public RecoveryIssue Issue { get; private set; }
     public int? ExpectedParts { get; internal set; }
     public int EmbeddedParts { get; internal set; }
     public int DetachedParts { get; internal set; }
@@ -33,10 +47,24 @@ public sealed class RecoveryResult
 /// <summary>Reads only trusted, static offline trees. Never use against a changing directory.</summary>
 public static partial class ProfileRecovery
 {
-    private sealed class Rejected(RecoveryIssue issue) : Exception
+    private sealed class Rejected(RecoveryIssue issue, string? detail = null) : Exception
     {
         public RecoveryIssue Issue => issue;
+        public string? Detail => detail;
     }
+
+    private static Rejected Unsupported(string reason) =>
+        new(RecoveryIssue.UnsupportedStructure, reason);
+
+    private static string EntityKind(MimeEntity? entity) => entity switch
+    {
+        MessagePart => "NestedMessage",
+        Multipart => "Multipart",
+        _ => "OtherEntity"
+    };
+
+    private static string EncodingKind(ContentEncoding encoding) =>
+        encoding == ContentEncoding.QuotedPrintable ? "QuotedPrintable" : "Other";
 
     private const int AggregateLimit = 64 * 1024 * 1024;
 
@@ -99,7 +127,7 @@ public static partial class ProfileRecovery
 
     internal static RecoveryResult Recover(string dataRoot, ProfileRecord record, bool allowReconstruction,
         string? expectedRevision, CancellationToken token, Func<string,FileStream> open, bool live = false,
-        Func<AttachmentIndex>? onMissingAttachment = null)
+        Func<AttachmentIndex>? onMissingAttachment = null, ResourceAudit? audit = null)
     {
         token.ThrowIfCancellationRequested();
         var result = new RecoveryResult(RecoveryIssue.None);
@@ -166,10 +194,10 @@ public static partial class ProfileRecovery
                     if (entity is not MimePart part)
                     {
                         entity.Dispose();
-                        throw new Rejected(RecoveryIssue.UnsupportedStructure);
+                        throw Unsupported("Detached/" + EntityKind(entity));
                     }
                     detached.Add(part);
-                    ValidateAttachment(part);
+                    ValidateAttachment(part, "Detached/");
                     result.DetachedParts++;
                 }
             }
@@ -186,15 +214,16 @@ public static partial class ProfileRecovery
                 throw new Rejected(RecoveryIssue.ProtectedContent);
 
             if (native)
-                return RecoverNative(source, message, record, result, allowReconstruction);
+                return RecoverNative(source, message, record, result, allowReconstruction, audit);
 
+            if (detached.Count > 0) audit?.ObserveDetachedBody(message.Body!);
             var embedded = Inspect(message);
             ValidateResources(message.Body!);
             result.EmbeddedParts = embedded.Count;
             if (cache?.AttachmentCount is not int count) throw new Rejected(RecoveryIssue.UnknownExpectation);
             if (record.HasAttachments is bool flag && flag != (count > 0))
                 throw new Rejected(RecoveryIssue.Ambiguous);
-            if (embedded.Count + detached.Count < count) throw new Rejected(RecoveryIssue.MissingPart);
+            if (embedded.Count + detached.Count < count) throw new Rejected(RecoveryIssue.MissingPart, "AttachmentCount");
             // Without a proven logical part key we cannot pair copies or infer positions.
             if (embedded.Count + detached.Count != count || (embedded.Count > 0 && detached.Count > 0))
                 throw new Rejected(RecoveryIssue.Ambiguous);
@@ -202,7 +231,7 @@ public static partial class ProfileRecovery
             ReadOnlyMemory<byte> output = source.MimePayload;
             if (detached.Count > 0)
             {
-                if (message.Body is not TextPart) throw new Rejected(RecoveryIssue.UnsupportedStructure);
+                if (message.Body is not TextPart) throw Unsupported("Strict/DetachedWithNonTextBody");
                 if (!allowReconstruction) throw new Rejected(RecoveryIssue.ReconstructionRequired);
                 output = Rebuild(message, detached, result.Revision, token);
                 result.Reconstructed = true;
@@ -211,7 +240,10 @@ public static partial class ProfileRecovery
             result.OutputSha256 = Convert.ToHexString(SHA256.HashData(output.Span));
             result.Mime = output;
         }
-        catch (Exception e) when (Classify(e) is { } issue) { result.Issue = issue; }
+        catch (Exception e) when (Classify(e) is { } issue)
+        {
+            result.SetIssue(issue, (e as Rejected)?.Detail);
+        }
         finally
         {
             foreach (var part in detached) part.Dispose();
@@ -236,30 +268,38 @@ public static partial class ProfileRecovery
             body = mixed[0];
             foreach (var entity in mixed.Skip(1))
             {
-                if (entity is not MimePart part) throw new Rejected(RecoveryIssue.UnsupportedStructure);
-                ValidateAttachment(part);
+                if (entity is not MimePart part) throw Unsupported("Embedded/" + EntityKind(entity));
+                ValidateAttachment(part, "Embedded/");
                 parts.Add(part);
             }
         }
-        if (body is not TextPart text || text.IsAttachment || (!text.IsPlain && !text.IsHtml) ||
-            text.Content?.Stream is not { Length: > 0 })
-            throw new Rejected(RecoveryIssue.UnsupportedStructure);
+        if (body is not TextPart text) throw Unsupported("Strict/Body" + EntityKind(body));
+        if (text.IsAttachment) throw Unsupported("Strict/BodyIsAttachment");
+        if (!text.IsPlain && !text.IsHtml) throw Unsupported("Strict/BodyMediaType");
+        if (text.Content?.Stream is not { Length: > 0 }) throw Unsupported("Strict/EmptyBody");
         if (text.ContentTransferEncoding == ContentEncoding.Base64) ValidateEncoding(text);
         else if (text.ContentTransferEncoding is not (ContentEncoding.Default or ContentEncoding.SevenBit
-            or ContentEncoding.EightBit)) throw new Rejected(RecoveryIssue.UnsupportedStructure);
+            or ContentEncoding.EightBit))
+            throw Unsupported("Strict/BodyEncoding/" + EncodingKind(text.ContentTransferEncoding));
         return parts;
     }
 
-    private static void ValidateAttachment(MimePart part)
+    private static void ValidateAttachment(MimePart part, string path)
     {
         if (IsProtected(part)) throw new Rejected(RecoveryIssue.ProtectedContent);
-        if (!part.IsAttachment || part.ContentId != null || string.IsNullOrEmpty(part.FileName) ||
-            part.Content == null || part.ContentTransferEncoding != ContentEncoding.Base64)
-            throw new Rejected(RecoveryIssue.UnsupportedStructure);
+        if (!part.IsAttachment) throw Unsupported(path + "MissingDisposition");
+        if (part.ContentId != null) throw Unsupported(path + "AttachmentCid");
+        if (string.IsNullOrEmpty(part.FileName)) throw Unsupported(path + "MissingFilename");
+        if (part.Content == null) throw Unsupported(path + "MissingContent");
+        if (part.ContentTransferEncoding != ContentEncoding.Base64)
+            throw Unsupported(path + "Encoding/" + EncodingKind(part.ContentTransferEncoding));
         int length = ValidateEncoding(part);
         if (part.ContentDisposition?.Size is long expected && expected != length)
-            throw new Rejected(RecoveryIssue.InvalidData);
+            throw new Rejected(RecoveryIssue.InvalidData, SizeFailure(expected, length));
     }
+
+    private static string SizeFailure(long declared, long actual) =>
+        declared < 0 ? "InvalidSize" : declared > actual ? "DeclaredLarger" : "DeclaredSmaller";
 
     // MimeKit intentionally tolerates malformed transfer data. Reject it before export.
     private static int ValidateEncoding(MimePart part)
@@ -273,7 +313,7 @@ public static partial class ProfileRecovery
         foreach (byte value in raw)
             if (value is not (9 or 10 or 13 or 32)) raw[length++] = value;
         if (length == 0 || !System.Buffers.Text.Base64.IsValid(raw.AsSpan(0, length), out int decoded))
-            throw new Rejected(RecoveryIssue.InvalidData);
+            throw new Rejected(RecoveryIssue.InvalidData, "InvalidBase64");
         return decoded;
     }
 

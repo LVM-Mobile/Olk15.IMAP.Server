@@ -69,12 +69,13 @@ internal sealed class LiveFiles
         string? revision = null) => Recover(root, record, reconstruct, out _, revision);
 
     internal static RecoveryResult Recover(string root, ProfileRecord record, bool reconstruct,
-        out FileStamp[]? stamps, string? revision = null, Func<AttachmentIndex>? onMissingAttachment = null)
+        out FileStamp[]? stamps, string? revision = null, Func<AttachmentIndex>? onMissingAttachment = null,
+        ResourceAudit? audit = null)
     {
         stamps = null;
         var group = new LiveFiles();
         var result = ProfileRecovery.Recover(root, record, reconstruct, revision, default, group.Read, live: true,
-            onMissingAttachment: onMissingAttachment);
+            onMissingAttachment: onMissingAttachment, audit: audit);
         if (result.Issue != RecoveryIssue.None) return result;
         var stamp = new CacheStamp(group);
         if (!stamp.Unchanged()) return new(RecoveryIssue.Changed);

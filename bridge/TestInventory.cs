@@ -19,7 +19,12 @@ internal static class TestInventory
             var result = LiveFiles.Recover(TestMailbox.Root, record, true);
             string key = result.Issue == RecoveryIssue.None ? "Eligible" : result.Issue.ToString();
             results[key] = results.GetValueOrDefault(key) + 1;
-            if (result.Issue != RecoveryIssue.None) continue;
+            if (result.Issue != RecoveryIssue.None)
+            {
+                if (!result.Mime.IsEmpty || result.OutputSha256 != null)
+                    throw new InvalidDataException("Rejected recovery exposed output.");
+                continue;
+            }
             var again = LiveFiles.Recover(TestMailbox.Root, record, true, result.Revision);
             if (again.Issue != RecoveryIssue.None || again.OutputSha256 != result.OutputSha256)
                 throw new InvalidDataException("Unstable revision");

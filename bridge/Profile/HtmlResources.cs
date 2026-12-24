@@ -14,14 +14,20 @@ internal sealed class HtmlResources
     private static readonly Regex CssUrl = new("""url\(\s*["']?([^"'\s)]+)""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     internal HashSet<string> Ids { get; } = new(StringComparer.Ordinal);
-    internal bool Invalid { get; private set; }
+    internal string? InvalidReason { get; private set; }
+    internal bool Invalid => InvalidReason != null;
 
     internal static HtmlResources Parse(string html)
     {
         var result = new HtmlResources();
-        if (html.Length > 4 * 1024 * 1024 || html.AsSpan().Count('<') > 100_000)
+        if (html.Length > 4 * 1024 * 1024)
         {
-            result.Invalid = true;
+            result.InvalidReason = "HtmlLengthLimit";
+            return result;
+        }
+        if (html.AsSpan().Count('<') > 100_000)
+        {
+            result.InvalidReason = "HtmlMarkupLimit";
             return result;
         }
         using var document = new HtmlParser().ParseDocument(html);
@@ -56,9 +62,17 @@ internal sealed class HtmlResources
         value = value.Trim().Replace("\r", "").Replace("\n", "").Replace("\t", "");
         if (!value.StartsWith("cid:", StringComparison.OrdinalIgnoreCase)) return;
         string id = Uri.UnescapeDataString(value[4..]);
-        if (id.Length is 0 or > 1024 || id.Any(char.IsControl) || Ids.Count >= 4096)
+        string? reason = id.Length switch
         {
-            Invalid = true;
+            0 => "EmptyCid",
+            > 1024 => "CidLengthLimit",
+            _ when id.Any(char.IsControl) => "CidControl",
+            _ when Ids.Count >= 4096 => "CidCountLimit",
+            _ => null
+        };
+        if (reason != null)
+        {
+            InvalidReason ??= reason;
             return;
         }
         Ids.Add(id);
@@ -107,10 +121,10 @@ public static partial class ProfileRecovery
         foreach (var text in bodies)
         {
             var references = HtmlResources.Parse(text.Text);
-            if (references.Invalid) throw new Rejected(RecoveryIssue.UnsupportedStructure);
+            if (references.Invalid) throw Unsupported("Html/" + references.InvalidReason);
             foreach (string id in references.Ids)
             {
-                if (!parts.TryGetValue(id, out var part)) throw new Rejected(RecoveryIssue.MissingPart);
+                if (!parts.TryGetValue(id, out var part)) throw new Rejected(RecoveryIssue.MissingPart, "InlineReference");
                 if (part == null || part == text || references.IsImage(id) &&
                     !part.ContentType.MediaType.Equals("image", StringComparison.OrdinalIgnoreCase))
                     throw new Rejected(RecoveryIssue.Ambiguous);

@@ -20,6 +20,9 @@ public static partial class ProfileRecovery
         AttachmentIndex index, CancellationToken token = default)
         => RecoverCachedHtml(root, record, File.OpenRead, token, index);
 
+    private static RecoveryResult UnsupportedCache(string reason) =>
+        new(RecoveryIssue.UnsupportedStructure, "Cache/" + reason);
+
     internal static RecoveryResult RecoverCachedHtml(string root, ProfileRecord record,
         Func<string, FileStream> open, CancellationToken token = default, AttachmentIndex? index = null,
         Func<AttachmentIndex>? onMissingAttachment = null)
@@ -51,7 +54,7 @@ public static partial class ProfileRecovery
         {
             var cache = Load(record.CachePath, Olk15Kind.Message);
             if (cache.RecordId != record.RecordId) return new(RecoveryIssue.IdentityMismatch);
-            if (cache.Html == null) return new(RecoveryIssue.UnsupportedStructure);
+            if (cache.Html == null) return UnsupportedCache("MissingHtml");
             if (record.NativeSources == 1)
             {
                 if (cache.Calendar.IsEmpty) return new(RecoveryIssue.Ambiguous);
@@ -68,7 +71,7 @@ public static partial class ProfileRecovery
             }
             if ((cache.AttachmentCount ?? 0) != record.DetachedParts ||
                 record.HasAttachments == true && record.DetachedParts == 0)
-                return new(RecoveryIssue.MissingPart);
+                return new(RecoveryIssue.MissingPart, "AttachmentCount");
 
             using var mail = cache.TransportHeaders.IsEmpty
                 ? CatalogEnvelope(cache, record) : CacheEnvelope(cache, record);
@@ -81,7 +84,7 @@ public static partial class ProfileRecovery
             var relatedHashes = new List<string>();
             var ids = new HashSet<string>(StringComparer.Ordinal);
             var references = HtmlResources.Parse(cache.Html);
-            if (references.Invalid) return new(RecoveryIssue.UnsupportedStructure);
+            if (references.Invalid) return UnsupportedCache("Html/" + references.InvalidReason);
             var body = new TextPart("html") { Text = cache.Html, ContentTransferEncoding = ContentEncoding.Base64 };
             mail.Body = body;
             string seed = Convert.ToHexString(SHA256.HashData(cache.TransportHeaders.IsEmpty
@@ -108,15 +111,20 @@ public static partial class ProfileRecovery
                     if (file.BlockId != item.BlockId) return new(RecoveryIssue.IdentityMismatch);
                     var entity = item.OpenAttachment();
                     mixed.Add(entity);
-                    if (entity is not MimePart part || part.Content == null || IsProtected(part) ||
-                        part.ContentTransferEncoding != ContentEncoding.Base64 ||
-                        (part.IsAttachment && string.IsNullOrWhiteSpace(part.FileName))) return new(RecoveryIssue.UnsupportedStructure);
+                    if (entity is not MimePart part) return UnsupportedCache(EntityKind(entity));
+                    if (part.Content == null) return UnsupportedCache("MissingContent");
+                    if (IsProtected(part)) return UnsupportedCache("ProtectedAttachment");
+                    if (part.ContentTransferEncoding != ContentEncoding.Base64)
+                        return UnsupportedCache("Encoding/" + EncodingKind(part.ContentTransferEncoding));
+                    if (part.IsAttachment && string.IsNullOrWhiteSpace(part.FileName))
+                        return UnsupportedCache("MissingFilename");
                     if (part.ContentId is { } id && !ids.Add(id)) return new(RecoveryIssue.Ambiguous);
-                    if (!part.IsAttachment && (part.ContentId == null || !references.Ids.Contains(part.ContentId)))
-                        return new(RecoveryIssue.UnsupportedStructure);
+                    if (!part.IsAttachment && part.ContentId == null) return UnsupportedCache("InlineWithoutCid");
+                    if (!part.IsAttachment && !references.Ids.Contains(part.ContentId!))
+                        return UnsupportedCache("UnreferencedInline");
                     int size = ValidateEncoding(part);
                     if (part.ContentDisposition?.Size is long declared && declared != size)
-                        return new(RecoveryIssue.InvalidData);
+                        return new(RecoveryIssue.InvalidData, SizeFailure(declared, size));
                     using var bytes = part.Content.Open();
                     string hash = Convert.ToHexString(SHA256.HashData(bytes));
                     if (!part.IsAttachment)
@@ -147,7 +155,7 @@ public static partial class ProfileRecovery
                 }
             }
             expected.InsertRange(0, relatedHashes);
-            if (!references.Ids.IsSubsetOf(ids)) return new(RecoveryIssue.MissingPart);
+            if (!references.Ids.IsSubsetOf(ids)) return new(RecoveryIssue.MissingPart, "InlineReference");
             using var output = new LimitedOutput();
             var format = FormatOptions.Default.Clone();
             format.NewLineFormat = NewLineFormat.Dos;
@@ -182,7 +190,10 @@ public static partial class ProfileRecovery
                 OutputSha256 = Convert.ToHexString(SHA256.HashData(wire))
             };
         }
-        catch (Exception ex) when (Classify(ex) is { } issue) { return new(issue); }
+        catch (Exception ex) when (Classify(ex) is { } issue)
+        {
+            return new(issue, (ex as Rejected)?.Detail);
+        }
     }
 
     private static MimeMessage CatalogEnvelope(Olk15Item cache, ProfileRecord record)
@@ -236,7 +247,7 @@ public static partial class ProfileRecovery
             if (components.Count == 0) throw new Rejected(RecoveryIssue.InvalidData);
             if (line.StartsWith("ATTACH:", StringComparison.OrdinalIgnoreCase) ||
                 line.StartsWith("ATTACH;", StringComparison.OrdinalIgnoreCase))
-                throw new Rejected(RecoveryIssue.MissingPart);
+                throw new Rejected(RecoveryIssue.MissingPart, "CalendarAttachment");
             if (line.StartsWith("BEGIN:", StringComparison.OrdinalIgnoreCase))
             {
                 string name = line[6..].ToUpperInvariant();

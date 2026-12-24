@@ -6,12 +6,23 @@ namespace Olk15.Profile;
 
 internal sealed class RecoveryInventory
 {
-    public int Version => 3;
+    public int Version => 5;
     public long Records { get; private init; }
     public long CatalogUnownedBlocks { get; private init; }
     public long CatalogUnownedSources { get; private init; }
     public int UniqueAttachmentBlocks { get; private init; }
     public int AmbiguousAttachmentBlocks { get; private init; }
+    public Counts SourceUnsupported { get; } = new();
+    public Counts NoSourceUnsupported { get; } = new();
+    public Counts CalendarFallbackUnsupported { get; } = new();
+    public bool StructureReasonsComplete => !SourceUnsupported.ContainsKey("Unclassified") &&
+        !NoSourceUnsupported.ContainsKey("Unclassified") && !CalendarFallbackUnsupported.ContainsKey("Unclassified");
+    public Counts RecoveryAttempts { get; } = new();
+    public Counts DetachedBodyShapes { get; } = new();
+    public Counts NativePartFailures { get; } = new();
+    public Counts CachePartFailures { get; } = new();
+    public Counts NativeResourceSizes { get; } = new();
+    public Counts NativeSizeShadow { get; } = new();
     public Counts NativeOutcomes { get; } = new();
     public Counts NoSourceOutcomes { get; } = new();
     public Counts NoSourceCacheByDownload { get; } = new();
@@ -23,10 +34,21 @@ internal sealed class RecoveryInventory
 
     internal sealed class Counts() : SortedDictionary<string, long>(StringComparer.Ordinal)
     {
+        internal void RequireTotal(long expected)
+        {
+            if (Values.Sum() != expected) throw new InvalidDataException();
+        }
+
         internal void Increment(string key, long n = 1)
         {
             if (n > 0) this[key] = this.GetValueOrDefault(key) + n;
         }
+    }
+
+    private static void RecordStructure(Counts counts, RecoveryResult result)
+    {
+        if (result.Issue == RecoveryIssue.UnsupportedStructure)
+            counts.Increment(result.StructureReason ?? "Unclassified");
     }
 
     internal static RecoveryInventory Scan(string root, string catalog, long? account, CancellationToken token, bool progress)
@@ -62,32 +84,45 @@ internal sealed class RecoveryInventory
                 report.NoSourceOutcomes.Increment(report.CheckCache(root, record, index, token));
             }
             else
-            {
-                var result = LiveFiles.Recover(root, record, true);
-                string outcome = result.Issue == RecoveryIssue.None ? "Eligible" : result.Issue.ToString();
-                if (result.Issue == RecoveryIssue.None)
-                {
-                    if (result.Reconstructed) report.Evidence.Increment("NativeReconstructed");
-                    report.Evidence.Increment("NativeEmbeddedParts", result.EmbeddedParts);
-                    report.Evidence.Increment("NativeDetachedParts", result.DetachedParts);
-                }
-                report.NativeOutcomes.Increment(outcome);
-                if (result.Issue == RecoveryIssue.MissingFile && record.CacheAddresses.HasValue)
-                {
-                    var (cache, _) = ProfileRecovery.InventoryCache(root, record);
-                    if (cache != null && !cache.Calendar.IsEmpty)
-                        report.MissingFileCalendarOutcomes.Increment(report.VerifyCache(root, record, cache, index, token));
-                }
-            }
+                report.CheckSource(root, record, index, token);
         }
-        long missing = report.NativeOutcomes.GetValueOrDefault("NoSource");
-        if (report.NativeOutcomes.Values.Sum() != report.Records ||
-            report.NoSourceOutcomes.Values.Sum() != missing ||
-            report.NoSourceCacheByDownload.Values.Sum() != missing ||
-            report.NoSourceBodyByAttachment.Values.Sum() != missing)
-            throw new InvalidDataException();
-        report.NoSourceMissingFiles.Reconcile(report.NoSourceOutcomes.GetValueOrDefault("MissingFile"));
+        report.Reconcile();
         return report;
+    }
+
+    private void Reconcile()
+    {
+        long missing = NativeOutcomes.GetValueOrDefault("NoSource");
+        SourceUnsupported.RequireTotal(NativeOutcomes.GetValueOrDefault("UnsupportedStructure"));
+        NoSourceUnsupported.RequireTotal(NoSourceOutcomes.GetValueOrDefault("UnsupportedStructure"));
+        CalendarFallbackUnsupported.RequireTotal(MissingFileCalendarOutcomes.GetValueOrDefault("UnsupportedStructure"));
+        NativeOutcomes.RequireTotal(Records);
+        NoSourceOutcomes.RequireTotal(missing);
+        NoSourceCacheByDownload.RequireTotal(missing);
+        NoSourceBodyByAttachment.RequireTotal(missing);
+        NoSourceMissingFiles.Reconcile(NoSourceOutcomes.GetValueOrDefault("MissingFile"));
+    }
+
+    private void CheckSource(string root, ProfileRecord record, AttachmentIndex index, CancellationToken token)
+    {
+        RecoveryAttempts.Increment("Source");
+        var result = LiveFiles.Recover(root, record, true, out _, audit: new ResourceAudit(this));
+        RecordStructure(SourceUnsupported, result);
+        if (result.FailureDetail is { } detail) NativePartFailures.Increment(detail);
+        string outcome = result.Issue == RecoveryIssue.None ? "Eligible" : result.Issue.ToString();
+        if (result.Issue == RecoveryIssue.None)
+        {
+            if (result.Reconstructed) Evidence.Increment("NativeReconstructed");
+            Evidence.Increment("NativeEmbeddedParts", result.EmbeddedParts);
+            Evidence.Increment("NativeDetachedParts", result.DetachedParts);
+        }
+        NativeOutcomes.Increment(outcome);
+        if (result.Issue == RecoveryIssue.MissingFile && record.CacheAddresses.HasValue)
+        {
+            var (cache, _) = ProfileRecovery.InventoryCache(root, record);
+            if (cache != null && !cache.Calendar.IsEmpty)
+                MissingFileCalendarOutcomes.Increment(VerifyCache(root, record, cache, index, token));
+        }
     }
 
     private string CheckCache(string root, ProfileRecord record, AttachmentIndex index, CancellationToken token)
@@ -128,7 +163,12 @@ internal sealed class RecoveryInventory
                 relocated = true;
             return LiveFiles.OpenTestFile(path);
         }
+        // The second verification read only confirms success or yields Changed.
+        bool fallback = record.NativeSources != 0;
+        RecoveryAttempts.Increment(fallback ? "CalendarFallback" : "NoSource");
         var result = ProfileRecovery.RecoverCachedHtml(root, record, Open, token, index);
+        RecordStructure(fallback ? CalendarFallbackUnsupported : NoSourceUnsupported, result);
+        if (result.FailureDetail is { } detail) CachePartFailures.Increment(detail);
         if (result.Issue != RecoveryIssue.None) return result.Issue.ToString();
         var check = ProfileRecovery.RecoverCachedHtml(root, record, Open, token, index);
         if (check.Issue != RecoveryIssue.None || check.OutputSha256 != result.OutputSha256)

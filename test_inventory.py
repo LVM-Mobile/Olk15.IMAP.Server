@@ -29,7 +29,7 @@ def descriptor(number, cid=b""):
     return directory([(0x1400012c, block_id(number)), (0x1e000140, cid)])
 
 
-def cache(record, headers=False, html=True, descriptors=()):
+def cache(record, headers=False, html=True, descriptors=(), calendar=False):
     fields = [
         (0x1e000002, f"{record}@secret.test".encode()),
         (0x1f000001, "hidden subject".encode("utf-16le")),
@@ -47,6 +47,8 @@ def cache(record, headers=False, html=True, descriptors=()):
         fields.append((0x1e000004, (
             f"From: a@secret.test\rTo: b@secret.test\rMessage-ID: <{record}@secret.test>\r"
             "Date: Tue, 1 Jan 2019 00:00:00 +0000\rSubject: secret\rContent-Type: text/html\r").encode()))
+    if calendar:
+        fields.append((0x1e000023, b"BEGIN:VCALENDAR\rEND:VCALENDAR"))
     if descriptors:
         sizes = struct.pack("<I", len(descriptors)) + b"".join(struct.pack("<H", len(d)) for d in descriptors)
         fields.append((0x0d000021, sizes + b"".join(descriptors)))
@@ -91,7 +93,14 @@ class InventoryTests(unittest.TestCase):
             self.assertFalse(result.stdout)
             return
         self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout)
+        report = json.loads(result.stdout)
+        self.assertTrue(report["StructureReasonsComplete"])
+        for reasons, outcomes in (("SourceUnsupported", "NativeOutcomes"),
+                                  ("NoSourceUnsupported", "NoSourceOutcomes"),
+                                  ("CalendarFallbackUnsupported", "MissingFileCalendarOutcomes")):
+            self.assertNotIn("Unclassified", report[reasons])
+            self.assertEqual(sum(report[reasons].values()), report[outcomes].get("UnsupportedStructure", 0))
+        return report
 
     def test_live_snapshot_matches_offline_counts(self):
         self.linked_cache([1], [descriptor(1, b"image@secret.test")])
@@ -233,6 +242,13 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(restored["NoSourceOutcomes"], {"VerifiedTransportHeaders": 1})
         self.assertEqual(restored["Evidence"]["VerifiedWithRelocatedParts"], 1)
         self.assertEqual(restored["Evidence"]["VerifiedCacheParts"], 2)
+        self.assertEqual(restored["RecoveryAttempts"], {"NoSource": 1})
+        self.assertFalse(restored["NoSourceUnsupported"])
+
+        regular.write_bytes(regular.read_bytes().replace(b"size=3", b"size=5"))
+        rejected = self.scan()
+        self.assertEqual(rejected["NoSourceOutcomes"], {"InvalidData": 1})
+        self.assertEqual(rejected["CachePartFailures"], {"DeclaredLarger": 1})
 
     def test_invalid_nested_attachment_claims(self):
         malformed = directory([(0x1400012c, block_id(3)), (0x1400012c, block_id(4))])
@@ -269,35 +285,180 @@ class InventoryTests(unittest.TestCase):
         audit = self.invoke()["NoSourceMissingFiles"]
         self.assertEqual(audit["MissingMessageKinds"], {"RegularAttachmentCandidate": 1})
 
+    def test_cache_structure_reasons(self):
+        self.linked_cache([1], [descriptor(1)])
+        self.db.execute("UPDATE Mail SET Message_HasAttachment=1")
+        self.db.commit()
+        self.db.close()
+        self.attachment(1, "1")
+        f = self.root / "Message Attachments/1.olk15MsgAttachment"
+        header = f.read_bytes()[:40]
+        for kind, disposition, encoding, reason in [
+            ("application/pkcs7-mime", "attachment", "8bit", "ProtectedAttachment"),
+            ("application/pdf", "attachment", "quoted-printable", "Encoding/QuotedPrintable"),
+            ("application/pdf", "attachment", "base64", "MissingFilename"),
+            ("application/pdf", "inline", "base64", "InlineWithoutCid"),
+            ("image/png", "inline\rContent-ID: <another@secret.test>", "base64", "UnreferencedInline"),
+        ]:
+            f.write_bytes(header + (f"Content-Type: {kind}\rContent-Disposition: {disposition}\r"
+                                    f"Content-Transfer-Encoding: {encoding}\r\rYWJj").encode())
+            report = self.scan("1")
+            self.assertEqual(report["RecoveryAttempts"], {"NoSource": 1})
+            self.assertEqual(report["NoSourceUnsupported"], {"Cache/" + reason: 1})
+            self.assertFalse(report["CachePartFailures"])
+
+        for payload, reason in [
+            (b"Content-Type: message/rfc822\r\rSubject: secret\r\rhello", "NestedMessage"),
+            (b"Content-Type: multipart/mixed; boundary=z\r\r--z\rContent-Type: text/plain\r\rhello\r--z--\r",
+             "Multipart"),
+        ]:
+            f.write_bytes(header + payload)
+            report = self.scan("1")
+            self.assertEqual(report["NoSourceUnsupported"], {"Cache/" + reason: 1})
+        # A header-only detached block has no content object.
+        f.write_bytes(header + b"Content-Type: application/pdf\rContent-Disposition: attachment; filename=x\r"
+                      b"Content-Transfer-Encoding: base64\r\r")
+        report = self.scan("1")
+        self.assertEqual(report["NoSourceUnsupported"], {"Cache/MissingContent": 1})
+
+    def test_calendar_fallback_separate_from_source(self):
+        self.linked_cache([], [])
+        bid = block_id(7)
+        self.db.execute("INSERT INTO Blocks VALUES (?,0x4D537263,'Message%20Sources/7.olk15MsgSource')", (bid,))
+        self.db.execute("INSERT INTO Mail_OwnedBlocks VALUES (1,?,0x4D537263)", (bid,))
+        data = cache(1, headers=True, html="<html><img src='cid:'></html>", calendar=True)
+        (self.root / "Messages/1.olk15Message").write_bytes(data)
+        report = self.invoke("1")
+        self.assertEqual(report["NativeOutcomes"], {"MissingFile": 1})
+        self.assertEqual(report["CalendarFallbackUnsupported"], {"Cache/Html/EmptyCid": 1})
+        self.assertEqual(report["RecoveryAttempts"], {"Source": 1, "CalendarFallback": 1})
+        self.assertFalse(report["NoSourceUnsupported"])
+
+    def native_source(self, record=5):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        with contextlib.closing(sqlite3.connect(self.root / "Outlook.copy.sqlite")) as db:
+            generate(db, self.root, native=True)
+            db.rollback()  # generate leaves a deletion of record 1 pending
+            db.execute("DELETE FROM Mail WHERE Record_RecordID != ?", (record,))
+            db.execute("DELETE FROM Folders WHERE Record_AccountUID != 1")
+            db.commit()
+        return self.root / f"Message Sources/{record}.olk15MsgSource"
+
+    def test_quoted_filename_cannot_supply_size_parameter(self):
+        f = self.native_source()
+        data = f.read_bytes().replace(b"filename=test.bin", b'filename="test; size=123; end.bin"')
+        escaped = data.replace(b"test;", br'test\";')
+        for payload, label in [(data, "Equal"), (escaped, "Equal"),
+                               (data.replace(b"; size=3", b""), "Absent")]:
+            f.write_bytes(payload)
+            report = self.scan("1")
+            self.assertEqual(report["NativeResourceSizes"], {f"Application/Base64/{label}/None": 1})
+            self.assertEqual(report["NativeOutcomes"], {"Eligible": 1})
+
+    def test_detached_body_shape_before_strict_rejection(self):
+        f = self.native_source(1)
+        prefix = f.read_bytes().split(b"Content-Type:", 1)[0]
+        f.write_bytes(prefix + b"Content-Type: multipart/alternative; boundary=z\r\n\r\n"
+                      b"--z\r\nContent-Type: text/plain\r\n\r\nhello\r\n--z--\r\n")
+        report = self.scan("1")
+        self.assertEqual(report["DetachedBodyShapes"], {"Alternative": 1})
+        self.assertEqual(report["SourceUnsupported"], {"Strict/BodyMultipart": 1})
+
+    def test_native_structure_reasons_and_shadow(self):
+        f = self.native_source()
+        data = f.read_bytes()
+        prefix = data.split(b"Content-Type:", 1)[0]
+        for payload, reason in [
+            (data.replace(b"multipart/alternative", b"multipart/secret"), "Native/MultipartSubtype"),
+            (prefix + b"Content-Type: application/octet-stream\r\rabc", "Native/NoBody"),
+            (prefix + b"Content-Type: message/rfc822\r\rSubject: secret\r\rhello", "Native/NestedMessage"),
+            (data.replace(b"<b>A B</b>", b"<img src='cid:%01'><img src='cid:'>"), "Html/CidControl"),
+        ]:
+            f.write_bytes(payload)
+            report = self.scan("1")
+            self.assertEqual(report["SourceUnsupported"], {reason: 1})
+            self.assertEqual(report["RecoveryAttempts"], {"Source": 1})
+            self.assertFalse(report["NativePartFailures"])
+        f.write_bytes(data.replace(b"size=3", b"size=7").replace(b"<b>A B</b>", b"<img src='cid:'>"))
+        report = self.scan("1")
+        self.assertFalse(report["SourceUnsupported"])
+        self.assertEqual(report["NativeSizeShadow"], {"Blocked/UnsupportedStructure": 1})
+
     def test_native_missing_image(self):
-        with tempfile.TemporaryDirectory() as temp:
-            self.root = Path(temp).resolve()
-            with contextlib.closing(sqlite3.connect(self.root / "Outlook.copy.sqlite")) as db:
-                generate(db, self.root, native=True)
-                db.execute("DELETE FROM Mail WHERE Record_RecordID != 5")
-                db.commit()
-            f = self.root / "Message Sources/5.olk15MsgSource"
-            f.write_bytes(f.read_bytes().replace(b"<b>A B</b>", b'<img src="cid:missing@test">'))
-            self.assertEqual(self.invoke("1")["NativeOutcomes"], {"MissingPart": 1})
+        f = self.native_source()
+        f.write_bytes(f.read_bytes().replace(b"<b>A B</b>", b'<img src="cid:missing@test">'))
+        self.assertEqual(self.invoke("1")["NativeOutcomes"], {"MissingPart": 1})
+
+    def test_size_shadow_never_promotes_or_double_counts(self):
+        f = self.native_source()
+        data = f.read_bytes()
+        for size, reason, bucket, shadow in [
+            (3, "Equal", "None", None),
+            (2, "DeclaredSmaller", "1-64", "OutsideScope"),
+            (6, "DeclaredLarger", "1-64", "NeedsIndependentEvidence"),
+            (67, "DeclaredLarger", "1-64", "NeedsIndependentEvidence"),
+            (68, "DeclaredLarger", "65-256", "NeedsIndependentEvidence"),
+            (65540, "DeclaredLarger", "65537+", "NeedsIndependentEvidence"),
+        ]:
+            f.write_bytes(data.replace(b"size=3", f"size={size}".encode()))
+            report = self.scan("1")
+            self.assertEqual(report["Version"], 5)
+            self.assertEqual(report["NativeOutcomes"], {"MissingPart" if shadow else "Eligible": 1})
+            self.assertEqual(report["NativePartFailures"], {reason: 1} if shadow else {})
+            self.assertEqual(report["NativeSizeShadow"], {shadow: 1} if shadow else {})
+            self.assertEqual(report["NativeResourceSizes"], {f"Application/Base64/{reason}/{bucket}": 1})
+        for param, label in [(b"", "Absent"), (b"; size=broken", "Invalid"),
+                             (b"; size=6; size=6", "Invalid")]:
+            f.write_bytes(data.replace(b"; size=3", param))
+            report = self.scan("1")
+            self.assertEqual(report["NativeResourceSizes"], {f"Application/Base64/{label}/None": 1})
+            self.assertNotIn("NeedsIndependentEvidence", report["NativeSizeShadow"])
+        larger = data.replace(b"size=3", b"size=6")
+        extra = larger[larger.index(b"--outer\rContent-Type: application"):].replace(
+            b"application/octet-stream", b"secret/custom")
+        f.write_bytes(larger.replace(b"--outer--\r", extra))
+        report = self.scan("1")
+        self.assertEqual(report["NativePartFailures"], {"DeclaredLarger": 1})
+        self.assertEqual(report["NativeResourceSizes"], {
+            "Application/Base64/DeclaredLarger/1-64": 1, "Other/Base64/DeclaredLarger/1-64": 1})
+        f.write_bytes(larger.replace(b"<b>A B</b>", b'<img src="cid:missing@test">'))
+        report = self.scan("1")
+        self.assertEqual(report["NativeOutcomes"], {"MissingPart": 1})
+        self.assertEqual(report["NativePartFailures"], {"DeclaredLarger": 1})
+        self.assertEqual(report["NativeSizeShadow"], {"Blocked/InlineReference": 1})
+
+    def test_strict_native_size_precedence(self):
+        f = self.native_source()
+        data = f.read_bytes()
+        extra = data[data.index(b"--outer\rContent-Type: application"):].replace(b"YWJj", b"!!!!")
+        for size, second, expected in [(3, False, "Eligible"), (3, True, "InvalidData"),
+                                       (2, False, "MissingPart"), (6, False, "MissingPart"),
+                                       (6, True, "MissingPart")]:
+            case = data.replace(b"size=3", f"size={size}".encode())
+            f.write_bytes(case.replace(b"--outer--\r", extra) if second else case)
+            result = subprocess.run(["dotnet", bridge, "--check-test-recovery"], cwd=self.root,
+                                    env=dict(os.environ, OLK15_TEST_ROOT=str(self.root)),
+                                    capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {expected: 1})
+        report = self.scan("1")
+        self.assertEqual(report["NativeOutcomes"], {"MissingPart": 1})
+        self.assertEqual(report["NativeSizeShadow"], {"Blocked/InvalidBase64": 1})
 
     def test_native_related_root_and_conflicts(self):
-        with tempfile.TemporaryDirectory() as temp:
-            self.root = Path(temp).resolve()
-            with contextlib.closing(sqlite3.connect(self.root / "Outlook.copy.sqlite")) as db:
-                generate(db, self.root, native=True)
-                db.execute("DELETE FROM Mail WHERE Record_RecordID != 5")
-                db.commit()
-            f = self.root / "Message Sources/5.olk15MsgSource"
-            prefix = f.read_bytes().split(b"Content-Type:", 1)[0]
-            root = (b'Content-Type: multipart/related; boundary=rel; start="<root@test>"\r\r'
-                    b'--rel\rContent-Type: text/html\rContent-ID: <root@test>\r\r'
-                    b'<img src="cid:image@test">\r')
-            image = (b'--rel\rContent-Type: image/png\rContent-ID: <image@test>\r'
-                     b'Content-Transfer-Encoding: base64\r\rYWJj\r')
-            for parts, status in [(image, "Eligible"), (image * 2, "Ambiguous"),
-                                  (image.replace(b"image/png", b"application/pdf"), "Ambiguous")]:
-                f.write_bytes(prefix + root + parts + b"--rel--\r")
-                self.assertEqual(self.scan("1")["NativeOutcomes"], {status: 1})
+        f = self.native_source()
+        prefix = f.read_bytes().split(b"Content-Type:", 1)[0]
+        root = (b'Content-Type: multipart/related; boundary=rel; start="<root@test>"\r\r'
+                b'--rel\rContent-Type: text/html\rContent-ID: <root@test>\r\r'
+                b'<img src="cid:image@test">\r')
+        image = (b'--rel\rContent-Type: image/png\rContent-ID: <image@test>\r'
+                 b'Content-Transfer-Encoding: base64\r\rYWJj\r')
+        for parts, status in [(image, "Eligible"), (image * 2, "Ambiguous"),
+                              (image.replace(b"image/png", b"application/pdf"), "Ambiguous")]:
+            f.write_bytes(prefix + root + parts + b"--rel--\r")
+            self.assertEqual(self.scan("1")["NativeOutcomes"], {status: 1})
 
     def test_native_integration_fixture(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -310,6 +471,7 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(report["NativeOutcomes"], {
                 "Eligible": 4, "MissingFile": 1, "UnknownExpectation": 1, "MissingPart": 1,
                 "InvalidData": 2, "ProtectedContent": 1, "IdentityMismatch": 2})
+            self.assertEqual(report["NativePartFailures"], {"DeclaredLarger": 1, "InvalidBase64": 1})
             self.assertFalse(report["NoSourceOutcomes"])
 
     def test_partial_without_timestamp(self):
